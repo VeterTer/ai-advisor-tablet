@@ -7,6 +7,7 @@ import java.nio.file.*;
 import java.io.IOException;
 import java.util.*;
 import java.util.function.Predicate;
+import java.util.function.BiConsumer;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -76,7 +77,7 @@ public final class GameFan {
     }
     private GameFan() {}
 
-    public static void register(CommandDispatcher<CommandSourceStack> dispatcher, Predicate<ServerPlayer> localHost) {
+    public static void register(CommandDispatcher<CommandSourceStack> dispatcher, Predicate<ServerPlayer> localHost,BiConsumer<ServerPlayer,String> toPlayer) {
         var root=Commands.literal("aifan");
         root.then(Commands.literal("mode")
             .requires(s->s.hasPermission(2)||real(s)!=null&&localHost.test(real(s)))
@@ -85,11 +86,11 @@ public final class GameFan {
                 c.getSource().sendSuccess(()->Component.literal("Fan Edition: "+r.mode.name().toLowerCase(Locale.ROOT)),false);
                 return 1;
             })
-            .then(Commands.literal("chat").executes(c->setMode(c.getSource(),Mode.CHAT)))
-            .then(Commands.literal("show").executes(c->setMode(c.getSource(),Mode.SHOW)))
-            .then(Commands.literal("sandbox").executes(c->setMode(c.getSource(),Mode.SANDBOX))));
+            .then(Commands.literal("chat").executes(c->setMode(c.getSource(),Mode.CHAT,toPlayer)))
+            .then(Commands.literal("show").executes(c->setMode(c.getSource(),Mode.SHOW,toPlayer)))
+            .then(Commands.literal("sandbox").executes(c->setMode(c.getSource(),Mode.SANDBOX,toPlayer))));
         root.then(Commands.literal("quiet").requires(s->real(s)!=null)
-            .then(Commands.literal("on").executes(c->quiet(real(c.getSource()),true,localHost)))
+            .then(Commands.literal("on").executes(c->{var p=real(c.getSource());toPlayer.accept(p,restoreMusic());return quiet(p,true,localHost);}))
             .then(Commands.literal("off").executes(c->quiet(real(c.getSource()),false,localHost))));
         root.then(Commands.literal("world").requires(s->real(s)!=null&&localHost.test(real(s))&&privateSolo(s.getServer()))
             .then(Commands.literal("on").executes(c->world(real(c.getSource()),true,localHost)))
@@ -103,11 +104,12 @@ public final class GameFan {
 
     private static WorldRules rules(MinecraftServer server){return WORLDS.computeIfAbsent(server,WorldRules::new);}
 
-    private static int setMode(CommandSourceStack source,Mode mode){
+    private static int setMode(CommandSourceStack source,Mode mode,BiConsumer<ServerPlayer,String> toPlayer){
         var r=rules(source.getServer());
         r.mode=mode;
         r.save();
         if(mode!=Mode.SANDBOX)discardProps(r);
+        if(mode==Mode.CHAT)source.getServer().getPlayerList().getPlayers().forEach(p->toPlayer.accept(p,restoreMusic()));
         source.sendSuccess(()->Component.literal("Fan Edition: "+mode.name().toLowerCase(Locale.ROOT)),false);
         return 1;
     }
@@ -178,7 +180,9 @@ public final class GameFan {
         JsonObject o;
         try{o=JsonParser.parseString(answer).getAsJsonObject();}catch(RuntimeException bad){return answer;}
         JsonElement raw=o.remove("fanAction");
-        if(raw==null)return answer;
+        JsonElement music=o.remove("fanMusic");
+        if(raw==null&&music==null)return answer;
+        if(music!=null)offerMusic(player,music,o);
         offer(player,FanDialogue.action(raw),device,canMutate,o);
         return o.toString();
     }
@@ -188,8 +192,19 @@ public final class GameFan {
         JsonObject response=new JsonObject();
         response.addProperty("op","fanNotice");
         response.add("session",request.get("session"));
+        offerMusic(player,request.get("music"),response);
         offer(player,FanDialogue.action(request.get("action")),ItemStack.EMPTY,false,response);
         return response;
+    }
+
+    private static String restoreMusic(){return "{\"op\":\"fanMusicState\",\"fanMusic\":\"vanilla\"}";}
+
+    private static void offerMusic(ServerPlayer p,JsonElement raw,JsonObject response){
+        if(raw==null||!raw.isJsonPrimitive()||!raw.getAsJsonPrimitive().isString()||!p.isAlive()||p.isSpectator())return;
+        var rules=rules(p.server);
+        if(rules.mode==Mode.CHAT||!rules.mayShow(p.getUUID()))return;
+        String track=FanMusic.select(raw.getAsString());
+        if(!track.isEmpty())response.addProperty("fanMusic",track);
     }
 
     private static void offer(ServerPlayer player,FanDialogue.Action a,ItemStack device,boolean canMutate,JsonObject reply){

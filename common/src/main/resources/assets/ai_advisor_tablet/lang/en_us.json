@@ -37,5 +37,7 @@
   "fan.ai_advisor_tablet.fake.start": "Deleting the world…",
   "fan.ai_advisor_tablet.fake.reveal": "Just kidding. Your save is untouched.",
   "fan.ai_advisor_tablet.portrait": "♥ Rika",
-  "fan.ai_advisor_tablet.mood.ecstatic": "Rika · ecstatic"
+  "fan.ai_advisor_tablet.mood.ecstatic": "Rika · ecstatic",
+  "fan.ai_advisor_tablet.mood.jealous": "Rika · jealous",
+  "key.ai_advisor_tablet.music.restore": "Restore Minecraft music"
 }

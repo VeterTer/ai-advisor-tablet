@@ -113,7 +113,7 @@ public final class AdvisorMod {
 
     @SubscribeEvent
     public void registerCommands(RegisterCommandsEvent event) {
-        dev.aiadvisor.tablet.fan.GameFan.register(event.getDispatcher(),AdvisorMod::localHost);
+        dev.aiadvisor.tablet.fan.GameFan.register(event.getDispatcher(),AdvisorMod::localHost,LegacyNetwork::toPlayer);
         event.getDispatcher().register(Commands.literal("aiadvisor")
                 .requires(source -> source.source instanceof ServerPlayer player && source.getEntity() == player && localHost(player))
                 .then(Commands.literal("lan").then(Commands.literal("personal")
@@ -416,6 +416,7 @@ public final class AdvisorMod {
                     .append("; tablet hand: ").append(hand.name())
                     .append("; main hand: ").append(BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()))
                     .append("; off hand: ").append(BuiltInRegistries.ITEM.getKey(player.getOffhandItem().getItem()));
+            text.append("; ").append(dev.aiadvisor.tablet.fan.GameSocialSnapshot.capture(player));
             if (inventory) {
                 text.append("; inventory (item IDs and counts only): ");
                 for (int index=0; index<player.getInventory().getContainerSize(); index++) {

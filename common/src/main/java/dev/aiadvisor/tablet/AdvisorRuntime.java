@@ -31,6 +31,7 @@ public final class AdvisorRuntime implements AutoCloseable {
     }
     private static final Logger LOG=Logger.getLogger("AI Advisor Tablet");
     private static final Gson JSON=new Gson();
+    private static final Gson PROMPT_JSON=new GsonBuilder().disableHtmlEscaping().create();
     private static final Set<String> PROVIDERS=Set.of("openai","gemini","claude","ollama","lmstudio","qwen","deepseek");
     private static final int INBOUND=20_000, OUTBOUND=27_000, PAGE=5, STORED_LINES=40;
     private static final long SESSION_MS=30*60_000L;
@@ -325,7 +326,7 @@ public final class AdvisorRuntime implements AutoCloseable {
                 +"Indexed server mods: "+b.mods.size()+". Mods (most relevant first, intentionally partial): "+JSON.toJson(relevantMods(b,question))
                 +". Candidate recipes: "+JSON.toJson(hits)
                 +". Known candidate multiblock blueprint IDs for clickable cards (do not invent positions): "+JSON.toJson(structures)
-                +". Player context (opt in, can be empty): "+JSON.toJson(safe(optional,1400));
+                +". Player context (opt in, can be empty): "+PROMPT_JSON.toJson(safe(optional,1400));
     }
     private static JsonObject packet(String op,Session s) {
         JsonObject o=new JsonObject();o.addProperty("op",op);if(s!=null)o.addProperty("session",s.id.toString());return o;
@@ -721,6 +722,7 @@ public final class AdvisorRuntime implements AutoCloseable {
                 o.add("structures",JSON.toJsonTree(buildingCards));
                 o.addProperty("mood",turn.mood().key());
                 if(turn.action()!=null)o.add("fanAction",turn.action().wire());
+                if(!turn.music().isEmpty())o.addProperty("fanMusic",turn.music());
                 send(reply,o);
             }
         });

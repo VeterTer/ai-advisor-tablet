@@ -87,7 +87,7 @@ final class ModernServer {
     }
 
     private static void registerCommands(RegisterCommandsEvent event) {
-        dev.aiadvisor.tablet.fan.GameFan.register(event.getDispatcher(),ModernServer::localHost);
+        dev.aiadvisor.tablet.fan.GameFan.register(event.getDispatcher(),ModernServer::localHost,ModernNetwork::send);
         event.getDispatcher().register(Commands.literal("aiadvisor")
                 .requires(source -> source.source instanceof ServerPlayer player && source.getEntity() == player && localHost(player))
                 .then(Commands.literal("lan").then(Commands.literal("personal")
@@ -593,6 +593,7 @@ final class ModernServer {
                             .map(key -> key.location().toString()).orElse("unknown"))
                     .append("\nMain hand: ").append(BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()));
         }
+        if (share) out.append("\n").append(dev.aiadvisor.tablet.fan.GameSocialSnapshot.capture(player));
         if (share && shareInventory) {
             var counts = new java.util.TreeMap<String, Integer>();
             var inventory = player.getInventory();

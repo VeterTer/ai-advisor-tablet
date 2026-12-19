@@ -82,7 +82,7 @@ final class LegacyNetwork {
         if (body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= C2S_LIMIT) CHANNEL.sendToServer(new Up(body));
     }
 
-    private static void toPlayer(ServerPlayer player, String json) {
+    static void toPlayer(ServerPlayer player, String json) {
         if (json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= S2C_LIMIT) {
             CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new Down(json));
         } else {

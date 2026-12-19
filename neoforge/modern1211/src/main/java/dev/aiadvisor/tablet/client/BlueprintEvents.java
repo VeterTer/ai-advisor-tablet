@@ -6,6 +6,7 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+import net.neoforged.neoforge.client.event.sound.PlaySoundEvent;
 
 @EventBusSubscriber(modid = "ai_advisor_tablet", value = Dist.CLIENT)
 public final class BlueprintEvents {
@@ -14,7 +15,12 @@ public final class BlueprintEvents {
     @SubscribeEvent
     public static void tick(ClientTickEvent.Post event) {
         BlueprintProjection.tick();
-        FanWelcomeScreen.pump();
+        FanWelcomeScreen.pump(); FanSoundtrack.tick();
+    }
+
+    @SubscribeEvent
+    public static void music(PlaySoundEvent event) {
+        if(FanSoundtrack.suppressMusic(event.getOriginalSound()))event.setSound(null);
     }
 
     @SubscribeEvent
@@ -28,5 +34,6 @@ public final class BlueprintEvents {
         event.register(BlueprintProjection.PIN);
         event.register(BlueprintProjection.ROTATE);
         event.register(BlueprintProjection.STOP);
+            event.register(FanSoundtrack.RESTORE);
     }
 }

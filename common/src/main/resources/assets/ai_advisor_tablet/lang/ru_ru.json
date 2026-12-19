@@ -37,5 +37,7 @@
   "fan.ai_advisor_tablet.fake.start": "Удаление мира…",
   "fan.ai_advisor_tablet.fake.reveal": "Шучу. Сохранение не тронуто.",
   "fan.ai_advisor_tablet.portrait": "♥ Рика",
-  "fan.ai_advisor_tablet.mood.ecstatic": "Рика · на пике счастья"
+  "fan.ai_advisor_tablet.mood.ecstatic": "Рика · на пике счастья",
+  "fan.ai_advisor_tablet.mood.jealous": "Рика · ревнует",
+  "key.ai_advisor_tablet.music.restore": "Вернуть обычную музыку"
 }

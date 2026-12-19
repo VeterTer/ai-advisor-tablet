@@ -42,6 +42,11 @@ for module, artifact, metadata, entrypoint, java_major, recipe_folder in TARGETS
 
             PACKAGE + "fan/FanDialogue.class",
             PACKAGE + "fan/GameFan.class",
+            PACKAGE + "fan/GameSocialSnapshot.class",
+            PACKAGE + "fan/FanSocialContext.class",
+            PACKAGE + "fan/FanTaste.class",
+            PACKAGE + "fan/FanMusic.class",
+            PACKAGE + "client/FanSoundtrack.class",
             PACKAGE + "fan/FanWorldPolicy.class",
             PACKAGE + "client/BlueprintEvents.class",
             PACKAGE + "structure/GameBlueprints.class",

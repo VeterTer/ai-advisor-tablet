@@ -118,6 +118,7 @@ public final class TabletScreen extends Screen {
             JsonObject data = JsonParser.parseString(json).getAsJsonObject();
             Minecraft mc = Minecraft.getInstance();
             String op = str(data, "op", "");
+            if ("fanMusicState".equals(op)) { FanSoundtrack.request(str(data,"fanMusic","")); return; }
             if ("fanWelcome".equals(op)) { FanWelcomeScreen.request(bool(data,"worldOption",false)); return; }
             if ("opened".equals(op)) {
                 TabletScreen screen = new TabletScreen(data, sender);
@@ -1035,8 +1036,11 @@ public final class TabletScreen extends Screen {
             result.addProperty("mood",turn.mood().key());
             onPacket("result", result);
             personal.remember(question, turn.text(), selected, structures, turn.mood().key());
-            if (turn.action() != null && java.util.Set.of("title","scene").contains(turn.action().kind()))
-                send("fanCosmetic", o -> o.add("action",turn.action().wire()));
+            boolean cosmetic = turn.action()!=null && java.util.Set.of("title","scene").contains(turn.action().kind());
+            if (cosmetic || !turn.music().isEmpty()) send("fanCosmetic", o -> {
+                if(cosmetic)o.add("action",turn.action().wire());
+                if(!turn.music().isEmpty())o.addProperty("music",turn.music());
+            });
         }));
     }
 
@@ -1473,8 +1477,8 @@ public final class TabletScreen extends Screen {
         else if (revision == 0) info = tr("Waiting for the server index.", "Ожидание индекса сервера.");
         if (y + cardHeight + 10 < bodyB - 39) g.drawString(font, shorten(info, total), bodyL, y + cardHeight + 7, MUTED, false);
         if (y + cardHeight + 25 < bodyB - 39) {
-            String help = tr("Quick lookups in chat: /recipe item_id and /mods",
-                "Поиск в чате: /recipe item_id и /mods");
+            String help = tr("World context: nearby players, mobs and food in hand.",
+                "Контекст мира: игроки, мобы рядом и еда в руке.");
             g.drawString(font, shorten(help, total), bodyL, y + cardHeight + 21, MUTED, false);
         }
     }
@@ -1531,6 +1535,7 @@ public final class TabletScreen extends Screen {
     }
 
     private void acceptFanNotice(JsonObject data) {
+        if(data.has("fanMusic"))FanSoundtrack.request(str(data,"fanMusic",""));
         if(bool(data,"fanFake",false))fanFakeTicks=92;
         FanDialogue.Action overlay=FanDialogue.action(data.get("fanOverlay"));
         if(overlay!=null && overlay.kind().equals("title") && !overlay.text().isBlank()){
