@@ -64,6 +64,7 @@ final class ModernRecipeSnapshot {
             boolean shapedGrid = width > 0 && height > 0 && width <= MAX_INGREDIENT_SLOTS && height <= MAX_INGREDIENT_SLOTS;
             var inputs = recipe.getIngredients();
             if (shapedGrid) ingredients.add("Grid " + width + "x" + height);
+            else if (recipe instanceof net.minecraft.world.item.crafting.ShapelessRecipe) ingredients.add("Shapeless");
             int slotTotal = shapedGrid ? width * height : inputs.size();
             for (int slot = 0; slot < Math.min(slotTotal, MAX_INGREDIENT_SLOTS); slot++) {
                 String label = shapedGrid ? "r" + (slot / width + 1) + "c" + (slot % width + 1) + ": " : "";

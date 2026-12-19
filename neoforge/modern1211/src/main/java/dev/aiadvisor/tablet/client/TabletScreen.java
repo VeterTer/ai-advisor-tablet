@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.aiadvisor.tablet.AdvisorRuntime;
 import dev.aiadvisor.tablet.PersonalLanAi;
+import dev.aiadvisor.tablet.recipe.RecipePreview;
 import dev.aiadvisor.tablet.ai.AiClient;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -41,7 +42,8 @@ public final class TabletScreen extends Screen {
     private static final int FRAME = 0xff18243a, PANEL = 0xff101827, SURFACE = 0xff080f1c;
     private static final int LINE = 0xff2d4058, MUTED = 0xff9bb0c8, TEXT = 0xffe0edf7;
     private static final int ACCENT = 0xff6de7d1, ALERT = 0xffffa6a6, CARD = 0xff1b2d43;
-    private static final int ROW = 11;
+    private static final int ROW = 11, INGREDIENT_SLOT = 19;
+    private static final int SLOT_BG = 0xff0c1625, SLOT_EDGE = 0xff52647f;
     private static final int MAX_TIMELINE = 100;
     private static final int MODEL_LOAD_TIMEOUT = 1200;
     private static final Pattern INLINE = Pattern.compile("\\*\\*([^\\n*]{1,180})\\*\\*|\u0060([^\\n\u0060]{1,180})\u0060|\\*([^\\n*]{1,180})\\*");
@@ -59,6 +61,7 @@ public final class TabletScreen extends Screen {
     private final ClientItemHints itemHints = new ClientItemHints();
     private final List<Entry> timeline = new ArrayList<>();
     private final List<DrawRow> rows = new ArrayList<>();
+    private PreviewTooltip previewTooltip;
     private int tab = CHAT, left, top, right, bottom, bodyL, bodyR, bodyT, bodyB;
     private int chatTop, chatBottom, contentHeight, scroll, historyPage, recipes, mods, revision;
     private boolean owner, canUse, canSaveKey, hasKey, guestAllowed, shareContext, shareInventory, borrowed, canEdit;
@@ -914,7 +917,7 @@ public final class TabletScreen extends Screen {
             boolean user = entry.role.equals("user");
             Component header = Component.literal(user ? tr("YOU", "ТЫ") : tr("ADVISOR", "СОВЕТНИК"))
                 .withStyle(ChatFormatting.BOLD);
-            rows.add(new DrawRow(y, header.getVisualOrderText(), user ? ACCENT : 0xffb5c9ff, ItemStack.EMPTY, false));
+            rows.add(new DrawRow(y, header.getVisualOrderText(), user ? ACCENT : 0xffb5c9ff, null));
             y += 13;
             boolean code = false;
             String[] split = entry.text.split("\\R", -1);
@@ -927,32 +930,98 @@ public final class TabletScreen extends Screen {
                 if (!code && (line.startsWith("- ") || line.startsWith("* "))) line = "• " + line.substring(2);
                 Component content = code ? Component.literal(line).withStyle(ChatFormatting.AQUA) : formatted(line, heading);
                 for (FormattedCharSequence piece : font.split(content, available)) {
-                    rows.add(new DrawRow(y, piece, TEXT, ItemStack.EMPTY, false));
+                    rows.add(new DrawRow(y, piece, TEXT, null));
                     y += ROW;
                 }
             }
             for (Recipe recipe : entry.recipes) {
-                ResourceLocation id = ResourceLocation.tryParse(recipe.outputId);
-                Item item = id == null ? null : BuiltInRegistries.ITEM.get(id);
-                ItemStack icon = item == null ? ItemStack.EMPTY : new ItemStack(item);
-                Component title = Component.literal(shorten(recipe.name + "   ·   " + recipe.type, available - 22))
-                    .withStyle(ChatFormatting.BOLD);
-                rows.add(new DrawRow(y, title.getVisualOrderText(), ACCENT, icon, true));
-                y += 20;
-                String ingredients = recipe.ingredients.isEmpty() ? tr("Ingredients unavailable", "Ингредиенты не отображаются")
-                    : String.join("   +   ", recipe.ingredients);
-                for (FormattedCharSequence ingredient : font.split(Component.literal(ingredients), available - 6)) {
-                    rows.add(new DrawRow(y, ingredient, MUTED, ItemStack.EMPTY, true));
-                    y += ROW;
-                }
-                rows.add(new DrawRow(y, Component.literal(shorten(recipe.id, available - 6)).getVisualOrderText(),
-                    MUTED, ItemStack.EMPTY, true));
-                y += ROW + 4;
+                Card card = makeCard(recipe);
+                rows.add(new DrawRow(y, null, 0, card));
+                y += card.height() + 5;
             }
             y += 9;
         }
         contentHeight = y;
         scroll = toBottom ? maxScroll() : clamp(scroll, 0, maxScroll());
+    }
+
+    private static Card makeCard(Recipe recipe) {
+        RecipePreview view = RecipePreview.from(recipe.type, recipe.name, recipe.ingredients);
+        List<CardSlot> slots = view.slots().stream().map(slot -> new CardSlot(
+            slot.options().stream().map(o -> itemStack(o.itemId(), o.count()))
+                .filter(stack -> !stack.isEmpty()).toList(), slot.unknown() || !slot.options().isEmpty())).toList();
+        return new Card(view, recipe.type, slots, itemStack(recipe.outputId, view.count()));
+    }
+
+    private static ItemStack itemStack(String key, int count) {
+        ResourceLocation id = ResourceLocation.tryParse(key);
+        Item item = id == null ? null : BuiltInRegistries.ITEM.get(id);
+        return item == null ? ItemStack.EMPTY : new ItemStack(item, count);
+    }
+
+    private String recipeCaption(Card card) {
+        return switch (card.preview.kind()) {
+            case GRID -> tr("Crafting", "Верстак") + " · " + card.preview.columns() + "×" + card.preview.rows();
+            case SHAPELESS -> tr("Shapeless crafting", "Крафт без формы");
+            case FURNACE -> tr("Furnace", "Печь");
+            case BLASTING -> tr("Blast furnace", "Плавильная печь");
+            case SMOKING -> tr("Smoker", "Коптильня");
+            case CAMPFIRE -> tr("Campfire", "Костёр");
+            case STONECUTTING -> tr("Stonecutter", "Камнерез");
+            case SMITHING -> tr("Smithing table", "Кузнечный стол");
+            case STATION -> tr("Inputs · ", "Ингредиенты · ") + card.type;
+        };
+    }
+
+    private void drawRecipeCard(GuiGraphics g, Card card, int x, int y, int w, int mouseX, int mouseY) {
+        g.fill(x, y, x + w, y + card.height(), CARD);
+        g.fill(x, y, x + 2, y + card.height(), ACCENT);
+        String title = card.output.isEmpty() ? (card.preview.title().startsWith("[")
+            ? tr("Dynamic or unknown result", "Результат не определён") : card.preview.title())
+            : card.output.getHoverName().getString();
+        g.drawString(font, shorten(title, w - 16), x + 8, y + 6, TEXT, false);
+        g.drawString(font, shorten(recipeCaption(card), w - 16), x + 8, y + 17, MUTED, false);
+
+        int cols = card.preview.columns(), lines = card.preview.rows(), grid = cols * INGREDIENT_SLOT;
+        int left = x + Math.max(6, (w - grid - 52) / 2);
+        int startY = y + 31, axis = startY + lines * INGREDIENT_SLOT / 2;
+        long cycle = System.nanoTime() / 1_500_000_000L;
+        for (int i = 0; i < card.slots.size(); i++) {
+            CardSlot slot = card.slots.get(i);
+            ItemStack stack = slot.options.isEmpty() ? ItemStack.EMPTY
+                : slot.options.get(Math.floorMod(cycle, slot.options.size()));
+            drawRecipeSlot(g, stack, slot.unknown, slot.options.size() > 1, left + i % cols * INGREDIENT_SLOT,
+                startY + i / cols * INGREDIENT_SLOT, mouseX, mouseY, false);
+        }
+        if (card.slots.isEmpty()) {
+            drawRecipeSlot(g, ItemStack.EMPTY, true, false, left, startY, mouseX, mouseY, false);
+        }
+        int arrow = left + grid + 7;
+        g.fill(arrow, axis - 1, arrow + 13, axis + 1, ACCENT);
+        for (int i = 0; i < 5; i++) {
+            g.fill(arrow + 9 + i, axis - 5 + i, arrow + 10 + i, axis + 5 - i, ACCENT);
+        }
+        drawRecipeSlot(g, card.output, true, false, arrow + 20, axis - 9, mouseX, mouseY, true);
+    }
+
+    private void drawRecipeSlot(GuiGraphics g, ItemStack stack, boolean unknown, boolean multiple,
+                                int x, int y, int mouseX, int mouseY, boolean output) {
+        g.fill(x, y, x + 18, y + 18, output ? ACCENT : SLOT_EDGE);
+        g.fill(x + 1, y + 1, x + 17, y + 17, SLOT_BG);
+        if (!stack.isEmpty()) {
+            g.renderItem(stack, x + 1, y + 1);
+            g.renderItemDecorations(font, stack, x + 1, y + 1);
+        } else if (unknown) {
+            g.drawString(font, "?", x + 6, y + 5, MUTED, false);
+        }
+        if (multiple) g.fill(x + 2, y + 14, x + 5, y + 16, ACCENT);
+        if (mouseX >= x && mouseX < x + 18 && mouseY >= y && mouseY < y + 18
+                && mouseY >= chatTop && mouseY < chatBottom) {
+            if (!stack.isEmpty()) previewTooltip = new PreviewTooltip(stack, null);
+            else if (unknown) previewTooltip = new PreviewTooltip(ItemStack.EMPTY, Component.literal(
+                output ? tr("Output unavailable", "Результат недоступен")
+                    : tr("Ingredient unavailable", "Ингредиент недоступен")));
+        }
     }
 
     private static MutableComponent formatted(String line, boolean headline) {
@@ -995,6 +1064,7 @@ public final class TabletScreen extends Screen {
     }
 
     @Override public void render(GuiGraphics g, int mouseX, int mouseY, float tick) {
+        previewTooltip = null;
         g.fill(0, 0, width, height, 0xc4081019);
         g.fill(left - 2, top - 2, right + 2, bottom + 2, 0xff091422);
         g.fill(left, top, right, bottom, FRAME);
@@ -1003,7 +1073,7 @@ public final class TabletScreen extends Screen {
         g.drawString(font, "AI ADVISOR   /   TABLET", bodyL, top + 11, TEXT, false);
         g.fill(bodyL, top + 47, bodyR, top + 48, LINE);
         if (revoked.isEmpty()) {
-            if (tab == CHAT) renderChat(g);
+            if (tab == CHAT) renderChat(g, mouseX, mouseY);
             else if (tab == SETTINGS) renderSettings(g);
             else if (tab == CREDENTIALS) renderCredentials(g);
             else if (tab == MODELS) renderModels(g);
@@ -1023,9 +1093,13 @@ public final class TabletScreen extends Screen {
             : tr("GUEST MODE · owner's provider", "ГОСТЕВОЙ РЕЖИМ · провайдер владельца"));
         g.drawString(font, shorten(status, Math.max(0, bodyR - bodyL)), bodyL, bottom - 14, toastError ? ALERT : MUTED, false);
         super.render(g, mouseX, mouseY, tick);
+        if (previewTooltip != null) {
+            if (!previewTooltip.stack.isEmpty()) g.renderTooltip(font, previewTooltip.stack, mouseX, mouseY);
+            else g.renderTooltip(font, previewTooltip.message, mouseX, mouseY);
+        }
     }
 
-    private void renderChat(GuiGraphics g) {
+    private void renderChat(GuiGraphics g, int mouseX, int mouseY) {
         String header = generating
             ? tr("Advisor is typing", "Советник печатает") + ".".repeat(1 + (int)(System.currentTimeMillis() / 350 % 3))
             : tr("Conversation", "Переписка");
@@ -1045,19 +1119,13 @@ public final class TabletScreen extends Screen {
         }
         for (DrawRow row : rows) {
             int y = chatTop + 5 + row.y - scroll;
-            if (y < chatTop - 20) continue;
             if (y >= chatBottom) break;
-            int x = bodyL + 7;
-            if (row.card) {
-                g.fill(bodyL + 4, y - 1, bodyR - 6, y + (row.icon.isEmpty() ? ROW : 19), CARD);
-                x += 4;
+            if (row.card != null) {
+                if (y + row.card.height() > chatTop)
+                    drawRecipeCard(g, row.card, bodyL + 4, y, bodyR - bodyL - 10, mouseX, mouseY);
+            } else if (y + ROW > chatTop) {
+                g.drawString(font, row.content, bodyL + 7, y, row.color, false);
             }
-            if (!row.icon.isEmpty()) {
-                g.renderItem(row.icon, x, y);
-                x += 20;
-                y += 4;
-            }
-            g.drawString(font, row.content, x, y, row.color, false);
         }
         if (maxScroll() > 0) {
             int h = chatBottom - chatTop;
@@ -1297,5 +1365,10 @@ public final class TabletScreen extends Screen {
     private record ModelChoice(String id, String label) {}
     private record Entry(String role, String text, List<Recipe> recipes) {}
     private record Recipe(String id, String type, String outputId, String name, List<String> ingredients) {}
-    private record DrawRow(int y, FormattedCharSequence content, int color, ItemStack icon, boolean card) {}
+    private record DrawRow(int y, FormattedCharSequence content, int color, Card card) {}
+    private record CardSlot(List<ItemStack> options, boolean unknown) {}
+    private record Card(RecipePreview preview, String type, List<CardSlot> slots, ItemStack output) {
+        int height() { return 37 + preview.rows() * INGREDIENT_SLOT; }
+    }
+    private record PreviewTooltip(ItemStack stack, Component message) {}
 }

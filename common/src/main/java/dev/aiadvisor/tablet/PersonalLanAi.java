@@ -159,10 +159,17 @@ public final class PersonalLanAi implements AutoCloseable {
     }
 
     public CompletableFuture<Void> remember(String question, String answer, JsonArray recipes) {
-        JsonArray cards = recipes.deepCopy();
-        // Cards are optional; never retain an unusually large or malformed payload in the profile.
-        if (JSON.toJson(cards).length() > 512) cards = new JsonArray();
-        final JsonArray storedCards = cards;
+        final JsonArray storedCards = new JsonArray();
+        // Keep complete cards, including their slot coordinates, within the local history budget.
+        int bytes = 2;
+        for (JsonElement card : recipes) {
+            if (storedCards.size() == 3) break;
+            if (!card.isJsonObject()) continue;
+            int next = JSON.toJson(card).getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
+            if (bytes + next > 4096) continue;
+            storedCards.add(card.deepCopy());
+            bytes += next;
+        }
         return io(() -> {
             JsonObject profile = load();
             String key = key(config(profile));

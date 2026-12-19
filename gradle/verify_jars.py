@@ -32,6 +32,7 @@ for module, artifact, metadata, entrypoint, java_major, recipe_folder in TARGETS
             PACKAGE + entrypoint,
             PACKAGE + "AdvisorRuntime.class",
             PACKAGE + "PersonalLanAi.class",
+            PACKAGE + "recipe/RecipePreview.class",
             PACKAGE + "client/TabletScreen.class",
             PACKAGE + "client/ClientItemHints.class",
             f"assets/{MOD}/models/item/tablet.json",

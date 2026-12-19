@@ -357,6 +357,7 @@ public final class AdvisorMod {
                     int height = recipe instanceof net.minecraftforge.common.crafting.IShapedRecipe<?> shaped
                             ? shaped.getRecipeHeight() : 0;
                     if (width>0 && height>0) ingredients.add("Grid "+width+"x"+height+" (row,column)");
+                    else if (recipe instanceof net.minecraft.world.item.crafting.ShapelessRecipe) ingredients.add("Shapeless");
                     int slot=0;
                     for (Ingredient ingredient : recipe.getIngredients()) {
                         String position=width>0&&height>0 ? "("+(slot/width+1)+","+(slot%width+1)+") " : "";
