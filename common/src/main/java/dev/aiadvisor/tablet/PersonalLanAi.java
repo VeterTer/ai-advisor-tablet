@@ -46,7 +46,7 @@ public final class PersonalLanAi implements AutoCloseable {
     }
 
     PersonalLanAi(Path gameDirectory, UUID player, String testEndpoint, AiClient ai) {
-        Path local = gameDirectory.toAbsolutePath().normalize().resolve("config").resolve("ai-advisor-personal");
+        Path local = gameDirectory.toAbsolutePath().normalize().resolve("config").resolve("ai-advisor-personal-fan");
         this.player = player;
         this.file = local.resolve(player.toString() + ".json");
         this.vault = new AdvisorVault(local.resolve("client-lan-v1"), local.resolve("vault"));
@@ -159,6 +159,10 @@ public final class PersonalLanAi implements AutoCloseable {
     }
 
     public CompletableFuture<Void> remember(String question, String answer, JsonArray recipes) {
+        return remember(question,answer,recipes,new JsonArray(),"calm");
+    }
+
+    public CompletableFuture<Void> remember(String question, String answer, JsonArray recipes, JsonArray structures, String mood) {
         final JsonArray storedCards = new JsonArray();
         // Keep complete cards, including their slot coordinates, within the local history budget.
         int bytes = 2;
@@ -175,7 +179,10 @@ public final class PersonalLanAi implements AutoCloseable {
             String key = key(config(profile));
             JsonArray history = history(profile);
             history.add(line("user", redact(question, key), new JsonArray()));
-            history.add(line("assistant", redact(answer, key), storedCards));
+            var saved=line("assistant", redact(answer, key), storedCards);
+            saved.add("structures",structures.deepCopy());
+            saved.addProperty("mood",mood);
+            history.add(saved);
             while (history.size() > HISTORY_SIZE) history.remove(0);
             profile.add("history", history);
             write(profile);

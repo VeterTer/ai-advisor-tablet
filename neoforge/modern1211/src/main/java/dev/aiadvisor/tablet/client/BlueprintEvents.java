@@ -14,6 +14,7 @@ public final class BlueprintEvents {
     @SubscribeEvent
     public static void tick(ClientTickEvent.Post event) {
         BlueprintProjection.tick();
+        FanWelcomeScreen.pump();
     }
 
     @SubscribeEvent

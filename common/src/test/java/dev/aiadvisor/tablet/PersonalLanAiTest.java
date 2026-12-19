@@ -63,7 +63,7 @@ class PersonalLanAiTest {
         } finally {
             mock.stop(0);
         }
-        Path profile = game.resolve("config").resolve("ai-advisor-personal").resolve(owner + ".json");
+        Path profile = game.resolve("config").resolve("ai-advisor-personal-fan").resolve(owner + ".json");
         assertFalse(Files.readString(profile).contains(KEY));
         try (PersonalLanAi reopened = new PersonalLanAi(game, owner, origin, new AiClient(true));
              PersonalLanAi other = new PersonalLanAi(game, UUID.randomUUID(), origin, new AiClient(true))) {

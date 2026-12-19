@@ -19,10 +19,10 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class LegacyNetwork {
-    private static final String VERSION = "4";
+    private static final String VERSION = "5-fan";
     private static final int C2S_LIMIT = 12_288;
     private static final int S2C_LIMIT = 30_000;
-    private static final Set<String> OPS = Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan", "structures", "blueprint");
+    private static final Set<String> OPS = Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan", "structures", "blueprint", "fanCosmetic");
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(AdvisorMod.MOD_ID,"tablet"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -90,6 +90,8 @@ final class LegacyNetwork {
         }
     }
 
+    static void fanWelcome(ServerPlayer player,boolean worldOption) { toPlayer(player,dev.aiadvisor.tablet.fan.GameFan.welcome(worldOption)); }
+
     static void error(ServerPlayer player, String code, String message) {
         JsonObject body = new JsonObject();
         body.addProperty("op","error");
@@ -127,6 +129,11 @@ final class LegacyNetwork {
         JsonElement requestedSession = request.get("session");
         if (requestedSession == null || !requestedSession.isJsonPrimitive()
                 || !requestedSession.getAsJsonPrimitive().isString() || !held.token.equals(requestedSession.getAsString())) return;
+        if ("fanCosmetic".equals(op)) {
+            if (state.runtime.personalLanEnabled() && AdvisorMod.personalLanEligible(player,held.binding.owner()))
+                toPlayer(player,dev.aiadvisor.tablet.fan.GameFan.personal(player,request).toString());
+            return;
+        }
         if ("rescan".equals(op)) {
             if (!AdvisorMod.localHost(player) && !player.hasPermissions(2)) {
                 error(player,"permission","Пересканирование доступно администратору.");
@@ -220,7 +227,10 @@ final class LegacyNetwork {
                                     return;
                                 }
                             }
-                            toPlayer(player,answer);
+                            String outgoing="result".equals(event)
+                                ?dev.aiadvisor.tablet.fan.GameFan.process(player,answer,player.getItemInHand(held.hand),
+                                    held.binding.owner().equals(holder)):answer;
+                            toPlayer(player,outgoing);
                         };
                         if (server.isSameThread()) send.run(); else server.execute(send);
                     });

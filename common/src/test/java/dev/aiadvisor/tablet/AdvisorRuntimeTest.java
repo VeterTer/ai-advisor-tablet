@@ -99,7 +99,7 @@ class AdvisorRuntimeTest {
             try(e){
                 body.set(new String(e.getRequestBody().readAllBytes(),UTF_8));
                 header.set(e.getRequestHeaders().getFirst("Authorization"));
-                byte[] b=("{\"choices\":[{\"message\":{\"content\":\"Use the copper recipe. "+key+"\"}}]}").getBytes(UTF_8);
+                byte[] b=("{\"choices\":[{\"message\":{\"content\":\"Н-не для меня. Скрафти minecraft:copper_ingot. "+key+"\"}}]}").getBytes(UTF_8);
                 e.getResponseHeaders().set("Content-Type","application/json");
                 e.sendResponseHeaders(200,b.length);e.getResponseBody().write(b);
             }

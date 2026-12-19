@@ -8,6 +8,7 @@ import dev.aiadvisor.tablet.AdvisorRuntime;
 import dev.aiadvisor.tablet.PersonalLanAi;
 import dev.aiadvisor.tablet.recipe.RecipePreview;
 import dev.aiadvisor.tablet.structure.Blueprint;
+import dev.aiadvisor.tablet.fan.FanDialogue;
 import dev.aiadvisor.tablet.ai.AiClient;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -40,9 +41,9 @@ import java.util.regex.Pattern;
 
 /** Client-only UI; parsing outside the screen never propagates malformed input to the game. */
 public final class TabletScreen extends Screen {
-    private static final int FRAME = 0xff18243a, PANEL = 0xff101827, SURFACE = 0xff080f1c;
+    private static final int FRAME = 0xff35213d, PANEL = 0xff101827, SURFACE = 0xff080f1c;
     private static final int LINE = 0xff2d4058, MUTED = 0xff9bb0c8, TEXT = 0xffe0edf7;
-    private static final int ACCENT = 0xff6de7d1, ALERT = 0xffffa6a6, CARD = 0xff1b2d43;
+    private static final int ACCENT = 0xfff8a9da, ALERT = 0xffffa6a6, CARD = 0xff322340;
     private static final int ROW = 11, INGREDIENT_SLOT = 19;
     private static final int SLOT_BG = 0xff0c1625, SLOT_EDGE = 0xff52647f;
     private static final int MAX_TIMELINE = 100;
@@ -63,6 +64,9 @@ public final class TabletScreen extends Screen {
     private final List<Entry> timeline = new ArrayList<>();
     private final List<DrawRow> rows = new ArrayList<>();
     private PreviewTooltip previewTooltip;
+    private FanDialogue.Action fanOverlay;
+    private int fanOverlayTicks, fanFakeTicks;
+    private FanDialogue.Mood fanMood=FanDialogue.Mood.CALM;
     private int tab = CHAT, left, top, right, bottom, bodyL, bodyR, bodyT, bodyB;
     private int chatTop, chatBottom, contentHeight, scroll, historyPage, recipes, mods, revision;
     private boolean owner, canUse, canSaveKey, hasKey, guestAllowed, shareContext, shareInventory, borrowed, canEdit;
@@ -94,7 +98,7 @@ public final class TabletScreen extends Screen {
     private Button sendButton, cancelButton, historyButton;
 
     private TabletScreen(JsonObject opened, Consumer<String> sender) {
-        super(Component.literal("AI Advisor Tablet"));
+        super(Component.literal("AI Advisor Tablet: Fan Edition"));
         this.sender = sender;
         this.session = str(opened, "session", "");
         this.ru = Minecraft.getInstance().getLanguageManager().getSelected().startsWith("ru");
@@ -114,6 +118,7 @@ public final class TabletScreen extends Screen {
             JsonObject data = JsonParser.parseString(json).getAsJsonObject();
             Minecraft mc = Minecraft.getInstance();
             String op = str(data, "op", "");
+            if ("fanWelcome".equals(op)) { FanWelcomeScreen.request(bool(data,"worldOption",false)); return; }
             if ("opened".equals(op)) {
                 TabletScreen screen = new TabletScreen(data, sender);
                 if (screen.session.isBlank()) return;
@@ -167,6 +172,7 @@ public final class TabletScreen extends Screen {
             }
             case "models" -> acceptModels(data);
             case "structures", "blueprint" -> acceptStructure(op, data);
+            case "fanNotice" -> acceptFanNotice(data);
             case "history" -> {
                 int page = num(data, "page", 0);
                 if (page != historyPage) return;
@@ -174,7 +180,9 @@ public final class TabletScreen extends Screen {
                 for (JsonElement one : list(data, "messages")) {
                     if (!one.isJsonObject() || received.size() == MAX_TIMELINE) break;
                     JsonObject message = one.getAsJsonObject();
-                    received.add(new Entry(str(message, "role", "assistant"), limited(str(message, "text", ""), 12000), recipeList(message)));
+                    if ("assistant".equals(str(message,"role","")) && message.has("mood") && page==0)
+                        fanMood=FanDialogue.Mood.parse(str(message,"mood","calm"));
+                    received.add(new Entry(str(message, "role", "assistant"), limited(str(message, "text", ""), 12000), recipeList(message), FanDialogue.ids(message.get("structures"))));
                 }
                 int oldHeight = contentHeight;
                 if (page == 0) timeline.clear();
@@ -202,7 +210,13 @@ public final class TabletScreen extends Screen {
             case "result" -> {
                 generating = false;
                 String answer = str(data, "text", "");
-                if (!answer.isBlank()) append(new Entry("assistant", limited(answer, 12000), recipeList(data)));
+                if (!answer.isBlank()) append(new Entry("assistant", limited(answer, 12000), recipeList(data),
+                    FanDialogue.ids(data.get("structures"))));
+                if(data.has("mood")){
+                    fanMood=FanDialogue.Mood.parse(str(data,"mood","calm"));
+                    FanPortrait.react(fanMood);
+                }
+                acceptFanNotice(data);
             }
             case "error" -> {
                 generating = false;
@@ -899,7 +913,7 @@ public final class TabletScreen extends Screen {
     private void personalPacket(String op, JsonObject data) {
         switch (op) {
             case "personalContext" -> acceptPersonalContext(data);
-            case "index", "revoked", "structures", "blueprint" -> onPacket(op, data);
+            case "index", "revoked", "structures", "blueprint", "fanNotice" -> onPacket(op, data);
             case "result" -> {
                 if (personalLookupTicks > 0) {
                     personalLookupTicks = 0;
@@ -918,7 +932,7 @@ public final class TabletScreen extends Screen {
 
     private void sendPersonal(String op, JsonObject data) {
         switch (op) {
-            case "close", "index", "rescan", "structures", "blueprint" -> sender.accept(data.toString());
+            case "close", "index", "rescan", "structures", "blueprint", "fanCosmetic" -> sender.accept(data.toString());
             case "cancel" -> {
                 cancelPersonalChat();
                 onPacket("status", new JsonObject());
@@ -1006,11 +1020,23 @@ public final class TabletScreen extends Screen {
             if (personalChat != call) return;
             personalChat = null;
             if (failure != null) { failPersonal(failure); return; }
+            FanDialogue.Turn turn = FanDialogue.parse(answer);
+            JsonArray selected = FanDialogue.selectCards(cards, turn, question);
+            JsonArray known = list(data, "structures");
+            JsonArray structures = new JsonArray();
+            List<String> candidates = new ArrayList<>();
+            for (JsonElement id : known) if(id.isJsonPrimitive() && id.getAsJsonPrimitive().isString() && candidates.size()<10)
+                candidates.add(id.getAsString());
+            FanDialogue.selectStructures(turn,candidates).forEach(structures::add);
             JsonObject result = new JsonObject();
-            result.addProperty("text", answer);
-            result.add("recipes", cards);
+            result.addProperty("text", turn.text().isBlank() ? "…" : turn.text());
+            result.add("recipes", selected);
+            result.add("structures", structures);
+            result.addProperty("mood",turn.mood().key());
             onPacket("result", result);
-            personal.remember(question, answer, cards);
+            personal.remember(question, turn.text(), selected, structures, turn.mood().key());
+            if (turn.action() != null && java.util.Set.of("title","scene").contains(turn.action().kind()))
+                send("fanCosmetic", o -> o.add("action",turn.action().wire()));
         }));
     }
 
@@ -1104,7 +1130,7 @@ public final class TabletScreen extends Screen {
         int y = 0, available = Math.max(34, bodyR - bodyL - 18);
         for (Entry entry : timeline) {
             boolean user = entry.role.equals("user");
-            Component header = Component.literal(user ? tr("YOU", "ТЫ") : tr("ADVISOR", "СОВЕТНИК"))
+            Component header = Component.literal(user ? tr("YOU", "ТЫ") : tr("RIKA", "РИКА"))
                 .withStyle(ChatFormatting.BOLD);
             rows.add(new DrawRow(y, header.getVisualOrderText(), user ? ACCENT : 0xffb5c9ff, null));
             y += 13;
@@ -1127,6 +1153,10 @@ public final class TabletScreen extends Screen {
                 Card card = makeCard(recipe);
                 rows.add(new DrawRow(y, null, 0, card));
                 y += card.height() + 5;
+            }
+            for (String id : entry.structures) {
+                rows.add(new DrawRow(y,null,0,null,id));
+                y += 27;
             }
             y += 9;
         }
@@ -1259,7 +1289,7 @@ public final class TabletScreen extends Screen {
         g.fill(left, top, right, bottom, FRAME);
         g.fill(left + 2, top + 2, right - 2, bottom - 2, PANEL);
         g.fill(left + 2, top + 2, right - 2, top + 4, ACCENT);
-        g.drawString(font, "AI ADVISOR   /   TABLET", bodyL, top + 11, TEXT, false);
+        g.drawString(font, "RIKA   /   FAN EDITION", bodyL, top + 11, TEXT, false);
         g.fill(bodyL, top + 47, bodyR, top + 48, LINE);
         if (revoked.isEmpty()) {
             if (tab == CHAT) renderChat(g, mouseX, mouseY);
@@ -1283,6 +1313,30 @@ public final class TabletScreen extends Screen {
             : tr("GUEST MODE · owner's provider", "ГОСТЕВОЙ РЕЖИМ · провайдер владельца"));
         g.drawString(font, shorten(status, Math.max(0, bodyR - bodyL)), bodyL, bottom - 14, toastError ? ALERT : MUTED, false);
         super.render(g, mouseX, mouseY, tick);
+        if (fanOverlayTicks > 0 && fanOverlay != null) {
+            String line = shorten(fanOverlay.text(),bodyR-bodyL-18);
+            int color = switch(fanOverlay.value()) {
+                case "scold" -> 0xffff7c82; case "victory" -> 0xffffce73;
+                case "quiet" -> 0xffbcc8d2; case "glitch" -> 0xffbd92ff; default -> ACCENT;
+            };
+            int middle=(bodyL+bodyR)/2, size=font.width(line)/2 + 7;
+            g.fill(middle-size,top+5,middle+size,top+24,0xf02a172f);
+            g.drawCenteredString(font,line,middle,top+10,color);
+        }
+        if (fanFakeTicks > 0) {
+            boolean reveal=fanFakeTicks<=32;
+            int center=width/2, baseline=height/2;
+            g.fill(0,0,width,height,0xf60a0610);
+            g.drawCenteredString(font,Component.translatable(reveal?"fan.ai_advisor_tablet.fake.reveal":"fan.ai_advisor_tablet.fake.start"),
+                center,baseline-20,reveal?ACCENT:0xffff7b82);
+            if(!reveal){
+                int half=Math.min(85,width/3);
+                g.fill(center-half,baseline,center+half,baseline+4,0xff473147);
+                g.fill(center-half,baseline,center-half+(92-fanFakeTicks)*half*2/60,baseline+4,0xffdf4969);
+            }
+            return;
+        }
+        if (tab==CHAT && revoked.isEmpty())FanPortrait.render(g,bodyR,chatTop,chatBottom);
         if (previewTooltip != null) {
             if (!previewTooltip.stack.isEmpty()) g.renderTooltip(font, previewTooltip.stack, mouseX, mouseY);
             else g.renderTooltip(font, previewTooltip.message, mouseX, mouseY);
@@ -1291,8 +1345,8 @@ public final class TabletScreen extends Screen {
 
     private void renderChat(GuiGraphics g, int mouseX, int mouseY) {
         String header = generating
-            ? tr("Advisor is typing", "Советник печатает") + ".".repeat(1 + (int)(System.currentTimeMillis() / 350 % 3))
-            : tr("Conversation", "Переписка");
+            ? tr("Rika is typing", "Рика печатает") + ".".repeat(1 + (int)(System.currentTimeMillis() / 350 % 3))
+            : Component.translatable("fan.ai_advisor_tablet.mood."+fanMood.key()).getString();
         g.drawString(font, shorten(header, Math.max(20, bodyR - bodyL - 98)), bodyL, bodyT + 4,
             generating ? ACCENT : MUTED, false);
         if (chatBottom <= chatTop) return;
@@ -1300,7 +1354,7 @@ public final class TabletScreen extends Screen {
         g.enableScissor(bodyL, chatTop, bodyR, chatBottom);
         if (rows.isEmpty()) {
             String intro = canUse
-                ? tr("Ask for a recipe, machine, or progression hint.", "Спроси о рецепте, станке или следующем шаге.")
+                ? tr("Talk to Rika. She might even ask you to build something.", "Поговори с Рикой. Может, она сама попросит тебя что-нибудь построить.")
                 : tr("This profile does not allow guest requests.", "Этот профиль не разрешает гостевые запросы.");
             for (int i = 0; i < Math.min(2, font.split(Component.literal(intro), bodyR - bodyL - 16).size()); i++) {
                 g.drawString(font, font.split(Component.literal(intro), bodyR - bodyL - 16).get(i),
@@ -1313,6 +1367,14 @@ public final class TabletScreen extends Screen {
             if (row.card != null) {
                 if (y + row.card.height() > chatTop)
                     drawRecipeCard(g, row.card, bodyL + 4, y, bodyR - bodyL - 10, mouseX, mouseY);
+            } else if (!row.blueprintId.isEmpty()) {
+                if (y + 22 > chatTop) {
+                    boolean hover = mouseX >= bodyL + 4 && mouseX < bodyR - 6 && mouseY >= y && mouseY < y + 22;
+                    g.fill(bodyL+4,y,bodyR-6,y+22,hover ? 0xff493156 : CARD);
+                    g.fill(bodyL+4,y,bodyL+6,y+22,ACCENT);
+                    g.drawString(font,shorten(tr("Blueprint: ", "Схема: ") + row.blueprintId + "  ›",bodyR-bodyL-29),
+                        bodyL+12,y+7,ACCENT,false);
+                }
             } else if (y + ROW > chatTop) {
                 g.drawString(font, row.content, bodyL + 7, y, row.color, false);
             }
@@ -1423,6 +1485,8 @@ public final class TabletScreen extends Screen {
 
     @Override public void tick() {
         super.tick();
+        if (fanOverlayTicks > 0) --fanOverlayTicks;
+        if (fanFakeTicks > 0) --fanFakeTicks;
         if (structureWaitingTicks > 0 && --structureWaitingTicks == 0) {
             pendingStructure = "";
             structureStatus = tr("The server did not return a blueprint response.", "Сервер не ответил на запрос схемы.");
@@ -1453,6 +1517,32 @@ public final class TabletScreen extends Screen {
         return super.mouseScrolled(x, y, horizontal, delta);
     }
 
+    @Override public boolean mouseClicked(double x,double y,int button) {
+        if(fanFakeTicks>0)return true;
+        if (button == 0 && tab == CHAT && x >= bodyL+4 && x < bodyR-6 && y >= chatTop && y < chatBottom) {
+            for (DrawRow row : rows) {
+                int y0 = chatTop + 5 + row.y - scroll;
+                if (!row.blueprintId.isEmpty() && y >= y0 && y < y0 + 22) {
+                    changeTab(STRUCTURES);
+                    blueprint = null;
+                    requestBlueprint(row.blueprintId);
+                    arrangeWidgets();
+                    return true;
+                }
+            }
+        }
+        return super.mouseClicked(x,y,button);
+    }
+
+    private void acceptFanNotice(JsonObject data) {
+        if(bool(data,"fanFake",false))fanFakeTicks=92;
+        FanDialogue.Action overlay=FanDialogue.action(data.get("fanOverlay"));
+        if(overlay!=null && overlay.kind().equals("title") && !overlay.text().isBlank()){
+            fanOverlay=overlay;
+            fanOverlayTicks=65;
+        }
+    }
+
     private boolean scrollChat(double delta) {
         int movement = (int) Math.round(delta * 28);
         scroll = clamp(scroll - movement, 0, maxScroll());
@@ -1460,6 +1550,7 @@ public final class TabletScreen extends Screen {
     }
 
     @Override public boolean keyPressed(int key, int scan, int mods) {
+        if(fanFakeTicks>0){if(key==GLFW.GLFW_KEY_ESCAPE)fanFakeTicks=0;return true;}
         if (tab == STRUCTURES && structureInput != null && structureInput.isFocused()
                 && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
             requestStructures(0);
@@ -1562,9 +1653,13 @@ public final class TabletScreen extends Screen {
     }
 
     private record ModelChoice(String id, String label) {}
-    private record Entry(String role, String text, List<Recipe> recipes) {}
+    private record Entry(String role, String text, List<Recipe> recipes, List<String> structures) {
+        Entry(String role,String text,List<Recipe> recipes) { this(role,text,recipes,List.of()); }
+    }
     private record Recipe(String id, String type, String outputId, String name, List<String> ingredients) {}
-    private record DrawRow(int y, FormattedCharSequence content, int color, Card card) {}
+    private record DrawRow(int y, FormattedCharSequence content, int color, Card card, String blueprintId) {
+        DrawRow(int y,FormattedCharSequence content,int color,Card card) { this(y,content,color,card,""); }
+    }
     private record CardSlot(List<ItemStack> options, boolean unknown) {}
     private record Card(RecipePreview preview, String type, List<CardSlot> slots, ItemStack output) {
         int height() { return 37 + preview.rows() * INGREDIENT_SLOT; }

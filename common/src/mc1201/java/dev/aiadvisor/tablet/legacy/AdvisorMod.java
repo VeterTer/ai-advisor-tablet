@@ -113,6 +113,7 @@ public final class AdvisorMod {
 
     @SubscribeEvent
     public void registerCommands(RegisterCommandsEvent event) {
+        dev.aiadvisor.tablet.fan.GameFan.register(event.getDispatcher(),AdvisorMod::localHost);
         event.getDispatcher().register(Commands.literal("aiadvisor")
                 .requires(source -> source.source instanceof ServerPlayer player && source.getEntity() == player && localHost(player))
                 .then(Commands.literal("lan").then(Commands.literal("personal")
@@ -158,6 +159,7 @@ public final class AdvisorMod {
 
     @SubscribeEvent
     public void stopping(ServerStoppingEvent event) {
+        dev.aiadvisor.tablet.fan.GameFan.stop(event.getServer());
         ServerState state = STATES.remove(event.getServer());
         if (state != null) state.runtime.close();
     }
@@ -232,6 +234,7 @@ public final class AdvisorMod {
     public void tick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         MinecraftServer server = event.getServer();
+        dev.aiadvisor.tablet.fan.GameFan.tick(server);
         ServerState state = state(server);
         if (state == null) return;
         if (state.reloadQueued) {
@@ -265,6 +268,12 @@ public final class AdvisorMod {
             if (server.getTickCount() % 20 == 0) state.prunePlayer(player);
             LegacyNetwork.checkSession(player, state);
         }
+    }
+
+    @SubscribeEvent
+    public void fanLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player && dev.aiadvisor.tablet.fan.GameFan.needsWelcome(player))
+            LegacyNetwork.fanWelcome(player,localHost(player)&&!player.server.isPublished());
     }
 
     @SubscribeEvent

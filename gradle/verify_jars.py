@@ -36,6 +36,13 @@ for module, artifact, metadata, entrypoint, java_major, recipe_folder in TARGETS
             PACKAGE + "client/TabletScreen.class",
             PACKAGE + "client/ClientItemHints.class",
             PACKAGE + "client/BlueprintProjection.class",
+            PACKAGE + "client/FanWelcomeScreen.class",
+            PACKAGE + "client/FanPortrait.class",
+            f"assets/{MOD}/textures/gui/rika_happy.png",
+
+            PACKAGE + "fan/FanDialogue.class",
+            PACKAGE + "fan/GameFan.class",
+            PACKAGE + "fan/FanWorldPolicy.class",
             PACKAGE + "client/BlueprintEvents.class",
             PACKAGE + "structure/GameBlueprints.class",
             f"data/{MOD}/{recipe_folder.replace('recipe', 'structure')}/multiblocks/demo_arch.nbt",

@@ -13,7 +13,7 @@ public final class BlueprintEvents {
 
     @SubscribeEvent
     public static void tick(TickEvent.ClientTickEvent event) {
-        if (event.phase == TickEvent.Phase.END) BlueprintProjection.tick();
+        if (event.phase == TickEvent.Phase.END) { BlueprintProjection.tick(); FanWelcomeScreen.pump(); }
     }
 
     @SubscribeEvent

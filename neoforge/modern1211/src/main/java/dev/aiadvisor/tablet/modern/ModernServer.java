@@ -53,7 +53,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 final class ModernServer {
     private static final Set<String> CLIENT_OPS =
-            Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan", "structures", "blueprint");
+            Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan", "structures", "blueprint", "fanCosmetic");
 
     private static final int REQUEST_BYTES = 12 * 1024;
     private static final int REQUEST_DEPTH = 16;
@@ -67,6 +67,7 @@ final class ModernServer {
 
     static void register(IEventBus bus) {
         bus.addListener(ModernServer::prepare);
+        bus.addListener(ModernServer::fanLogin);
         bus.addListener(ModernServer::registerCommands);
         bus.addListener(ModernServer::start);
         bus.addListener(ModernServer::stop);
@@ -86,6 +87,7 @@ final class ModernServer {
     }
 
     private static void registerCommands(RegisterCommandsEvent event) {
+        dev.aiadvisor.tablet.fan.GameFan.register(event.getDispatcher(),ModernServer::localHost);
         event.getDispatcher().register(Commands.literal("aiadvisor")
                 .requires(source -> source.source instanceof ServerPlayer player && source.getEntity() == player && localHost(player))
                 .then(Commands.literal("lan").then(Commands.literal("personal")
@@ -129,6 +131,7 @@ final class ModernServer {
     }
 
     private static void stop(ServerStoppingEvent event) {
+        dev.aiadvisor.tablet.fan.GameFan.stop(event.getServer());
         State state = state(event.getServer());
         if (state != null) {
             current = null;
@@ -298,6 +301,11 @@ final class ModernServer {
             closeHeld(state, player, false);
             return;
         }
+        if ("fanCosmetic".equals(op)) {
+            if (state.runtime.personalLanEnabled() && personalLanEligible(player,held.id.owner))
+                ModernNetwork.send(player,dev.aiadvisor.tablet.fan.GameFan.personal(player,msg).toString());
+            return;
+        }
         if ("rescan".equals(op)) {
             if (!localHost(player) && !player.hasPermissions(2)) {
                 error(player, "FORBIDDEN", "Пересканирование доступно администратору сервера.");
@@ -383,7 +391,10 @@ final class ModernServer {
                         held.accepted = true;
                         ModernNetwork.sendPose(player, held.hand == InteractionHand.MAIN_HAND ? 1 : 2);
                     }
-                    ModernNetwork.send(player, response);
+                    String outgoing="result".equals(op)
+                        ?dev.aiadvisor.tablet.fan.GameFan.process(player,response,player.getItemInHand(held.hand),
+                            held.id.owner.equals(holder)):response;
+                    ModernNetwork.send(player,outgoing);
                     String code = errorCode(response);
                     if ("revoked".equals(op) || "error".equals(op) &&
                             (!held.accepted || "SESSION_EXPIRED".equals(code) || "GUEST_DENIED".equals(code))) {
@@ -443,6 +454,11 @@ final class ModernServer {
             }
         }
         return held != null;
+    }
+
+    private static void fanLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player && dev.aiadvisor.tablet.fan.GameFan.needsWelcome(player))
+            ModernNetwork.send(player,dev.aiadvisor.tablet.fan.GameFan.welcome(localHost(player)&&!player.server.isPublished()));
     }
 
     private static void logout(PlayerEvent.PlayerLoggedOutEvent event) {
@@ -532,6 +548,7 @@ final class ModernServer {
     }
 
     private static void tickServer(ServerTickEvent.Post event) {
+        dev.aiadvisor.tablet.fan.GameFan.tick(event.getServer());
         State state = state(event.getServer());
         if (state == null) return;
         for (int i = 0; i < 4; i++) {
