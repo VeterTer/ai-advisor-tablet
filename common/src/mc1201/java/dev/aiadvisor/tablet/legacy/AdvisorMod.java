@@ -332,6 +332,8 @@ public final class AdvisorMod {
         }
 
         void rebuild(MinecraftServer server) {
+            var resources = server.getResourceManager();
+            runtime.reloadBlueprints(() -> dev.aiadvisor.tablet.structure.GameBlueprints.load(resources, "structures"));
             runtime.indexStarted();
             recipeViews = new ArrayList<>();
             modViews = ModList.get().getMods().stream().map(mod -> mod.getModId() + " — " + mod.getDisplayName()).sorted().toList();

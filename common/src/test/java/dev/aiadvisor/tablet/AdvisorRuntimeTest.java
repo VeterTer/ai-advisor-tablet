@@ -1,6 +1,7 @@
 package dev.aiadvisor.tablet;
 
 import com.google.gson.*;
+import dev.aiadvisor.tablet.structure.Blueprint;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -31,6 +32,27 @@ class AdvisorRuntimeTest {
     private String open(AdvisorRuntime r,UUID who,UUID id,boolean local)throws InterruptedException {
         op(r,who,id,Map.of("op","open","local",local));
         return take("opened").get("session").getAsString();
+    }
+    @Test void blueprintsWorkWithoutApiCredentialsAndRespectSession() throws Exception {
+        try (var runtime=new AdvisorRuntime(world)) {
+            UUID id=runtime.activate(owner);
+            String session=open(runtime,owner,id,true);
+            var blueprint=new Blueprint("mod:blast_furnace",2,2,2,List.of("minecraft:stone"),List.of(new Blueprint.Cell(1,0,1,0)));
+            runtime.reloadBlueprints(()->List.of(blueprint));
+            JsonObject results;
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+            do {
+                op(runtime,owner,id,Map.of("op","structures","session",session,"query","blast furnace","request","sample"));
+                results=take("structures");
+                if(results.get("loading").getAsBoolean())Thread.sleep(10);
+            } while(results.get("loading").getAsBoolean() && System.nanoTime()<deadline);
+            assertEquals("mod:blast_furnace",results.getAsJsonArray("ids").get(0).getAsString());
+            assertEquals("sample",results.get("request").getAsString());
+            op(runtime,owner,id,Map.of("op","blueprint","session",session,"id",blueprint.id()));
+            assertEquals(blueprint,Blueprint.decode(take("blueprint").getAsJsonObject("blueprint")));
+            op(runtime,owner,id,Map.of("op","blueprint","session","", "id",blueprint.id()));
+            assertEquals("SESSION_EXPIRED",take("error").get("code").getAsString());
+        }
     }
     @Test void activationPersistsAndRevokesAllOldIds() throws Exception {
         UUID old,current;

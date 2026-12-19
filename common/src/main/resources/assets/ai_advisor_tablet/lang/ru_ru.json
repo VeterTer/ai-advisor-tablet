@@ -4,5 +4,13 @@
   "advancements.ai_advisor_tablet.tablet.title": "Соберите планшет ИИ-советника",
   "ai_advisor_tablet.lan.on": "Личный ИИ по LAN включён. Гости могут открыть свои планшеты.",
   "ai_advisor_tablet.lan.off": "Личный ИИ по LAN выключен. Планшет хоста работает как раньше.",
-  "ai_advisor_tablet.lan.unavailable": "Планшет ИИ-советника недоступен в этом мире."
+  "ai_advisor_tablet.lan.unavailable": "Планшет ИИ-советника недоступен в этом мире.",
+  "key.categories.ai_advisor_tablet": "AI Advisor Tablet",
+  "message.ai_advisor_tablet.projection.start": "Проекция: закрепить %s | поворот %s | скрыть %s",
+  "message.ai_advisor_tablet.projection.stop": "Проекция скрыта.",
+  "message.ai_advisor_tablet.projection.aim": "Наведи прицел на грань блока, чтобы переместить проекцию.",
+  "message.ai_advisor_tablet.projection.pin": "Проекция закреплена.",
+  "key.ai_advisor_tablet.projection.pin": "Закрепить или переместить проекцию",
+  "key.ai_advisor_tablet.projection.rotate": "Повернуть проекцию на 90°",
+  "key.ai_advisor_tablet.projection.stop": "Скрыть проекцию"
 }

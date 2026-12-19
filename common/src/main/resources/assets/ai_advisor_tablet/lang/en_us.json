@@ -4,5 +4,13 @@
   "advancements.ai_advisor_tablet.tablet.title": "Build an AI Advisor Tablet",
   "ai_advisor_tablet.lan.on": "Personal LAN AI is enabled. Guests can now open their own tablets.",
   "ai_advisor_tablet.lan.off": "Personal LAN AI is disabled. The host's own tablet is unchanged.",
-  "ai_advisor_tablet.lan.unavailable": "AI Advisor Tablet is unavailable in this world."
+  "ai_advisor_tablet.lan.unavailable": "AI Advisor Tablet is unavailable in this world.",
+  "key.categories.ai_advisor_tablet": "AI Advisor Tablet",
+  "message.ai_advisor_tablet.projection.start": "Projection: pin %s | rotate %s | hide %s",
+  "message.ai_advisor_tablet.projection.stop": "Projection hidden.",
+  "message.ai_advisor_tablet.projection.aim": "Aim at a block face to move the projection.",
+  "message.ai_advisor_tablet.projection.pin": "Projection pinned.",
+  "key.ai_advisor_tablet.projection.pin": "Pin or move projection",
+  "key.ai_advisor_tablet.projection.rotate": "Rotate projection 90°",
+  "key.ai_advisor_tablet.projection.stop": "Hide projection"
 }

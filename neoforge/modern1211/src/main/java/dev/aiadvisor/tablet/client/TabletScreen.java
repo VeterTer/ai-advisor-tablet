@@ -7,6 +7,7 @@ import com.google.gson.JsonParser;
 import dev.aiadvisor.tablet.AdvisorRuntime;
 import dev.aiadvisor.tablet.PersonalLanAi;
 import dev.aiadvisor.tablet.recipe.RecipePreview;
+import dev.aiadvisor.tablet.structure.Blueprint;
 import dev.aiadvisor.tablet.ai.AiClient;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -50,7 +51,7 @@ public final class TabletScreen extends Screen {
     private static final String[] PROVIDERS = {"openai", "gemini", "claude", "ollama", "lmstudio", "qwen", "deepseek"};
     private static final String[] PROVIDER_LABELS = {"OpenAI compatible", "Gemini", "Claude", "Ollama", "LM Studio", "Qwen (DashScope)", "DeepSeek"};
     private static final String GEMINI_KEYS = "https://aistudio.google.com/app/apikey";
-    private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3, MODELS = 4, GEMINI_HELP = 5;
+    private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3, MODELS = 4, GEMINI_HELP = 5, STRUCTURES = 6;
     private final Consumer<String> sender;
     private final String session;
     private final PersonalLanAi personal;
@@ -78,6 +79,14 @@ public final class TabletScreen extends Screen {
     private double temperature = 0.4;
     private boolean canRescan, indexing;
     private int indexPollTicks, rescanTicks, rescanRevision;
+    private EditBox structureInput;
+    private String structureQuery = "", structureStatus = "", pendingStructure = "";
+    private final List<String> structureIds = new ArrayList<>();
+    private int structurePage, structurePages=1, structureLayer, materialPage, structureWaitingTicks;
+    private boolean showMaterials;
+    private Blueprint blueprint;
+    private List<ItemStack> structureItems = List.of();
+    private List<java.util.Map.Entry<String,Integer>> materials = List.of();
     private MultiLineEditBox composer;
     private MultiLineEditBox promptInput;
     private EditBox modelInput, temperatureInput;
@@ -157,6 +166,7 @@ public final class TabletScreen extends Screen {
                 } else if (tab != CHAT) arrangeWidgets();
             }
             case "models" -> acceptModels(data);
+            case "structures", "blueprint" -> acceptStructure(op, data);
             case "history" -> {
                 int page = num(data, "page", 0);
                 if (page != historyPage) return;
@@ -271,7 +281,7 @@ public final class TabletScreen extends Screen {
 
     private void arrangeWidgets() {
         clearWidgets();
-        composer = null; promptInput = null; modelInput = null; temperatureInput = null;
+        structureInput = null; composer = null; promptInput = null; modelInput = null; temperatureInput = null;
         keyInput = null; sendButton = null; cancelButton = null; historyButton = null;
         int halfWidth = Math.min(268, (width - 12) / 2);
         int halfHeight = Math.min(180, (height - 10) / 2);
@@ -288,18 +298,21 @@ public final class TabletScreen extends Screen {
             return;
         }
 
-        int tabWidth = Math.max(35, (bodyR - bodyL - 8) / 3);
+        int tabWidth = Math.max(33, (bodyR - bodyL - 12) / 4);
         addButton(bodyL, top + 27, tabWidth, 18, tr("Chat", "Чат"), () -> changeTab(CHAT)).active = tab != CHAT;
         addButton(bodyL + tabWidth + 4, top + 27, tabWidth, 18, tr("AI settings", "Настройки ИИ"),
             () -> changeTab(SETTINGS)).active = tab != SETTINGS && tab != CREDENTIALS && tab != MODELS && tab != GEMINI_HELP;
         addButton(bodyL + 2 * (tabWidth + 4), top + 27, tabWidth, 18, tr("Context", "Контекст"),
             () -> changeTab(CONTEXT)).active = tab != CONTEXT;
+        addButton(bodyL + 3 * (tabWidth + 4), top + 27, tabWidth, 18, tr("Structures", "Схемы"),
+            () -> changeTab(STRUCTURES)).active = tab != STRUCTURES;
 
         if (tab == CHAT) buildChat();
         else if (tab == SETTINGS) buildSettings();
         else if (tab == CREDENTIALS) buildCredentials();
         else if (tab == MODELS) buildModels();
         else if (tab == GEMINI_HELP) buildGeminiHelp();
+        else if (tab == STRUCTURES) buildStructures();
         else buildContext();
         updateButtons();
     }
@@ -311,6 +324,7 @@ public final class TabletScreen extends Screen {
         tab = which;
         arrangeWidgets();
         if (which == CONTEXT) send("index", o -> {});
+        if (which == STRUCTURES && blueprint == null) requestStructures(structurePage);
     }
 
     private void keepSettingsDraft() {
@@ -513,6 +527,181 @@ public final class TabletScreen extends Screen {
         if (!sendSettings()) afterSettingsTab = -1;
     }
 
+    private void requestStructures(int page) {
+        if (structureInput != null) structureQuery = structureInput.getValue();
+        pendingStructure = UUID.randomUUID().toString();
+        structureWaitingTicks = 120;
+        structureStatus = tr("Searching…", "Поиск…");
+        send("structures", o -> {
+            o.addProperty("page", page);
+            o.addProperty("query", structureQuery);
+            o.addProperty("request", pendingStructure);
+        });
+    }
+
+    private void requestBlueprint(String id) {
+        pendingStructure = UUID.randomUUID().toString();
+        structureWaitingTicks = 120;
+        structureStatus = tr("Opening blueprint…", "Загрузка схемы…");
+        send("blueprint", o -> { o.addProperty("id", id); o.addProperty("request", pendingStructure); });
+    }
+
+    private void acceptStructure(String op, JsonObject data) {
+        if (pendingStructure.isEmpty() || !pendingStructure.equals(str(data, "request", ""))) return;
+        pendingStructure = "";
+        structureWaitingTicks = 0;
+        structureStatus = "";
+        if ("structures".equals(op)) {
+            structurePage = num(data, "page", 0);
+            structurePages = Math.max(1, num(data, "pages", 1));
+            structureIds.clear();
+            for (var id : list(data, "ids")) {
+                if (structureIds.size() >= 4) break;
+                if (id.isJsonPrimitive() && id.getAsJsonPrimitive().isString()) structureIds.add(limited(id.getAsString(), 166));
+            }
+            if (structureIds.isEmpty()) structureStatus = bool(data, "loading", false)
+                ? tr("Indexing structures. Search again in a moment.", "Схемы ещё индексируются. Повтори поиск чуть позже.")
+                : tr("No matching blueprints.", "Подходящих схем нет.");
+        } else {
+            if (bool(data, "oversized", false)) {
+                structureStatus = tr("This blueprint is too large for the tablet.", "Эта схема слишком большая для планшета.");
+            } else if (bool(data, "missing", false)) {
+                structureStatus = tr("The blueprint is no longer available.", "Схема больше недоступна.");
+            } else {
+                try {
+                    blueprint = Blueprint.decode(data.getAsJsonObject("blueprint"));
+                    structureItems = blueprint.palette().stream().map(this::structureItem).toList();
+                    materials = new ArrayList<>(blueprint.materials().entrySet());
+                    structureLayer = 0;
+                    materialPage = 0;
+                    showMaterials = false;
+                } catch (RuntimeException unsupported) {
+                    blueprint = null;
+                    structureStatus = tr("Invalid blueprint data.", "Сервер прислал некорректную схему.");
+                }
+            }
+        }
+        if (tab == STRUCTURES) arrangeWidgets();
+    }
+
+    private ItemStack structureItem(String state) {
+        ResourceLocation key = ResourceLocation.tryParse(Blueprint.blockId(state));
+        return key == null ? ItemStack.EMPTY : BuiltInRegistries.BLOCK.getOptional(key)
+            .map(block -> new ItemStack(block.asItem())).orElse(ItemStack.EMPTY);
+    }
+
+    private void buildStructures() {
+        int span = bodyR - bodyL;
+        if (blueprint == null) {
+            int searchWidth = Math.min(86, span / 3);
+            structureInput = edit(bodyL, bodyT, span - searchWidth - 4, 18,
+                tr("Blueprint name or ID", "Название или ID схемы"), structureQuery, 166, true);
+            structureInput.setHint(Component.literal(tr("e.g. blast_furnace", "например, blast_furnace")));
+            final EditBox input = structureInput;
+            input.setResponder(value -> structureQuery = value);
+            addButton(bodyR - searchWidth, bodyT, searchWidth, 18, tr("Search", "Найти"), () -> requestStructures(0));
+            for (int i = 0; i < structureIds.size(); i++) {
+                String id = structureIds.get(i);
+                addButton(bodyL, bodyT + 23 + i * 17, span, 16, shorten(id, span - 10), () -> requestBlueprint(id));
+            }
+            addButton(bodyL, bodyB - 18, 31, 18, "‹", () -> requestStructures(structurePage - 1)).active = structurePage > 0;
+            addButton(bodyR - 31, bodyB - 18, 31, 18, "›", () -> requestStructures(structurePage + 1))
+                .active = structurePage + 1 < structurePages;
+            return;
+        }
+        int third = (span - 8) / 3;
+        addButton(bodyL, bodyT, third, 18, tr("‹ List", "‹ Список"), () -> { blueprint = null; arrangeWidgets(); });
+        addButton(bodyL + third + 4, bodyT, third, 18,
+            showMaterials ? tr("Layers", "Слои") : tr("Materials", "Материалы"),
+            () -> { showMaterials = !showMaterials; arrangeWidgets(); });
+        addButton(bodyR - third, bodyT, third, 18, tr("Project", "Проекция"), () -> {
+            BlueprintProjection.start(blueprint);
+            onClose();
+        });
+        if (showMaterials) {
+            int perPage = structureMaterialRows();
+            addButton(bodyL, bodyB - 18, 31, 18, "‹", () -> { materialPage--; arrangeWidgets(); }).active = materialPage > 0;
+            addButton(bodyR - 31, bodyB - 18, 31, 18, "›", () -> { materialPage++; arrangeWidgets(); })
+                .active = (materialPage + 1) * perPage < materials.size();
+        } else {
+            addButton(bodyL, bodyB - 18, 31, 18, "−", () -> { structureLayer--; arrangeWidgets(); }).active = structureLayer > 0;
+            addButton(bodyR - 31, bodyB - 18, 31, 18, "+", () -> { structureLayer++; arrangeWidgets(); })
+                .active = structureLayer + 1 < blueprint.height();
+        }
+    }
+
+    private int structureMaterialRows() { return Math.max(1,(bodyB - bodyT - 53) / 19); }
+
+    private void structureFooter(GuiGraphics g, String label) {
+        g.drawCenteredString(font, shorten(label, bodyR - bodyL - 68), (bodyL + bodyR) / 2, bodyB - 13, ACCENT);
+    }
+
+    private void renderStructures(GuiGraphics g, int mx, int my) {
+        if (blueprint == null) {
+            if (!structureStatus.isEmpty())
+                g.drawString(font, shorten(structureStatus, bodyR - bodyL), bodyL,
+                    Math.min(bodyB - 31, bodyT + 25 + 17 * structureIds.size()), MUTED, false);
+            structureFooter(g, (structurePage + 1) + " / " + structurePages);
+            return;
+        }
+        String dims = blueprint.width() + "×" + blueprint.height() + "×" + blueprint.depth();
+        g.drawString(font, shorten(blueprint.id() + "   ·   " + dims, bodyR - bodyL), bodyL, bodyT + 22, TEXT, false);
+        if (showMaterials) {
+            int perPage = structureMaterialRows();
+            int first = materialPage * perPage;
+            for (int i = first; i < Math.min(first + perPage, materials.size()); i++) {
+                var material = materials.get(i);
+                int y = bodyT + 33 + (i-first)*19;
+                ItemStack item = structureItem(material.getKey());
+                if (!item.isEmpty()) g.renderItem(item, bodyL + 1, y);
+                String name = item.isEmpty() ? material.getKey() : item.getHoverName().getString();
+                g.drawString(font, shorten("×" + material.getValue() + "  " + name, bodyR - bodyL - 23),
+                    bodyL + 21, y+4, TEXT, false);
+                if (mx >= bodyL && mx < bodyR && my >= y && my < y + 17)
+                    previewTooltip = new PreviewTooltip(ItemStack.EMPTY, Component.literal(material.getKey()));
+            }
+            structureFooter(g, (materialPage + 1) + " / " + Math.max(1, (materials.size()+perPage-1)/perPage));
+            return;
+        }
+        structureFooter(g, tr("Layer ", "Слой ") + (structureLayer + 1) + " / " + blueprint.height()
+            + tr(" · top view", " · вид сверху"));
+        int yBase = bodyT + 33, innerH = Math.max(1, bodyB - 22 - yBase), innerW = bodyR - bodyL;
+        float cell = Math.min(20f, Math.min((float)innerW / blueprint.width(), (float)innerH / blueprint.depth()));
+        int xBase = bodyL + (int)(innerW-cell*blueprint.width())/2;
+        int zBase = yBase + (int)(innerH-cell*blueprint.depth())/2;
+        g.fill(xBase, zBase, xBase + (int)(cell*blueprint.width()), zBase + (int)(cell*blueprint.depth()), SLOT_BG);
+        if (cell >= 4) {
+            for (int i = 0; i <= blueprint.width(); i++) {
+                int x = xBase + (int)(i*cell);
+                g.fill(x,zBase,x+1,zBase+(int)(cell*blueprint.depth()),LINE);
+            }
+            for (int i = 0; i <= blueprint.depth(); i++) {
+                int z = zBase + (int)(i*cell);
+                g.fill(xBase,z,xBase+(int)(cell*blueprint.width()),z+1,LINE);
+            }
+        }
+        for (var point : blueprint.cells()) {
+            if (point.y() != structureLayer) continue;
+            int x = xBase+(int)(point.x()*cell), z = zBase+(int)(point.z()*cell);
+            int nextX = xBase+(int)((point.x()+1)*cell), nextZ = zBase+(int)((point.z()+1)*cell);
+            boolean hovered = mx>=x && mx<nextX && my>=z && my<nextZ;
+            ItemStack item = structureItems.get(point.state());
+            int color = cell >= 8 ? CARD : 0xff507b89 + (point.state()*0x00132331 & 0x007f7f7f);
+            g.fill(x,z,nextX,nextZ,hovered ? ACCENT : color);
+            if (cell >= 8 && !item.isEmpty()) {
+                float scale = Math.min(1f, (cell-2f)/16f);
+                g.pose().pushPose();
+                g.pose().translate(x + (cell-16*scale)/2, z + (cell-16*scale)/2, 0);
+                g.pose().scale(scale,scale,1f);
+                g.renderItem(item,0,0);
+                g.pose().popPose();
+            } else if (cell >= 12 && item.isEmpty()) g.drawString(font,"?",x+4,z+2,TEXT,false);
+            if (hovered) previewTooltip = new PreviewTooltip(ItemStack.EMPTY, Component.literal(
+                "X" + point.x() + " Y" + point.y() + " Z" + point.z() + "  "
+                    + shorten(blueprint.palette().get(point.state()), Math.max(40,width-75))));
+        }
+    }
+
     private void buildContext() {
         int total = bodyR - bodyL;
         int b = (total - 6) / 2;
@@ -710,7 +899,7 @@ public final class TabletScreen extends Screen {
     private void personalPacket(String op, JsonObject data) {
         switch (op) {
             case "personalContext" -> acceptPersonalContext(data);
-            case "index", "revoked" -> onPacket(op, data);
+            case "index", "revoked", "structures", "blueprint" -> onPacket(op, data);
             case "result" -> {
                 if (personalLookupTicks > 0) {
                     personalLookupTicks = 0;
@@ -729,7 +918,7 @@ public final class TabletScreen extends Screen {
 
     private void sendPersonal(String op, JsonObject data) {
         switch (op) {
-            case "close", "index", "rescan" -> sender.accept(data.toString());
+            case "close", "index", "rescan", "structures", "blueprint" -> sender.accept(data.toString());
             case "cancel" -> {
                 cancelPersonalChat();
                 onPacket("status", new JsonObject());
@@ -1078,6 +1267,7 @@ public final class TabletScreen extends Screen {
             else if (tab == CREDENTIALS) renderCredentials(g);
             else if (tab == MODELS) renderModels(g);
             else if (tab == GEMINI_HELP) renderGeminiHelp(g);
+            else if (tab == STRUCTURES) renderStructures(g, mouseX, mouseY);
             else renderContext(g);
         } else {
             int y = bodyT + 7;
@@ -1233,6 +1423,10 @@ public final class TabletScreen extends Screen {
 
     @Override public void tick() {
         super.tick();
+        if (structureWaitingTicks > 0 && --structureWaitingTicks == 0) {
+            pendingStructure = "";
+            structureStatus = tr("The server did not return a blueprint response.", "Сервер не ответил на запрос схемы.");
+        }
         if (!released && personal != null
                 && ((personalContextTicks > 0 && --personalContextTicks == 0)
                     || (personalLookupTicks > 0 && --personalLookupTicks == 0))) {
@@ -1266,6 +1460,11 @@ public final class TabletScreen extends Screen {
     }
 
     @Override public boolean keyPressed(int key, int scan, int mods) {
+        if (tab == STRUCTURES && structureInput != null && structureInput.isFocused()
+                && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+            requestStructures(0);
+            return true;
+        }
         if (tab == CHAT && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)
             && hasControlDown() && composer != null) {
             submitChat();

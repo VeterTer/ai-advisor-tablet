@@ -35,6 +35,11 @@ for module, artifact, metadata, entrypoint, java_major, recipe_folder in TARGETS
             PACKAGE + "recipe/RecipePreview.class",
             PACKAGE + "client/TabletScreen.class",
             PACKAGE + "client/ClientItemHints.class",
+            PACKAGE + "client/BlueprintProjection.class",
+            PACKAGE + "client/BlueprintEvents.class",
+            PACKAGE + "structure/GameBlueprints.class",
+            f"data/{MOD}/{recipe_folder.replace('recipe', 'structure')}/multiblocks/demo_arch.nbt",
+
             f"assets/{MOD}/models/item/tablet.json",
             f"data/{MOD}/{recipe_folder}/tablet.json",
         }

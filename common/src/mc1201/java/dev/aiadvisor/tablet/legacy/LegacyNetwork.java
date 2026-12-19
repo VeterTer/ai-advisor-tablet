@@ -19,10 +19,10 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class LegacyNetwork {
-    private static final String VERSION = "3";
+    private static final String VERSION = "4";
     private static final int C2S_LIMIT = 12_288;
     private static final int S2C_LIMIT = 30_000;
-    private static final Set<String> OPS = Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
+    private static final Set<String> OPS = Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan", "structures", "blueprint");
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(AdvisorMod.MOD_ID,"tablet"), () -> VERSION, VERSION::equals, VERSION::equals);
 

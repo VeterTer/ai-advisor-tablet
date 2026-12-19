@@ -3,10 +3,11 @@ def commonProject = rootProject.project(':common')
 def assetRoot = commonProject.layout.projectDirectory
 sourceSets.main {
     java.srcDir(assetRoot.dir('src/main/java'))
+    java.srcDir(assetRoot.dir('src/game/java'))
+    resources.srcDir(assetRoot.dir(project.ext.legacySources ? 'src/mc1201/resources' : 'src/mc1211/resources'))
     resources.srcDir(assetRoot.dir('src/main/resources'))
     if (project.ext.legacySources) {
         java.srcDir(assetRoot.dir('src/mc1201/java'))
-        resources.srcDir(assetRoot.dir('src/mc1201/resources'))
     }
 }
 

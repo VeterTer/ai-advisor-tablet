@@ -53,7 +53,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 final class ModernServer {
     private static final Set<String> CLIENT_OPS =
-            Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
+            Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan", "structures", "blueprint");
 
     private static final int REQUEST_BYTES = 12 * 1024;
     private static final int REQUEST_DEPTH = 16;
@@ -631,6 +631,8 @@ final class ModernServer {
         }
 
         void beginIndex() {
+            var resources = server.getResourceManager();
+            runtime.reloadBlueprints(() -> dev.aiadvisor.tablet.structure.GameBlueprints.load(resources, "structure"));
             runtime.indexStarted();
             building = new ModernRecipeSnapshot(server,
                     ModList.get().getMods().stream().map(info -> info.getModId() + " | " + info.getDisplayName())
