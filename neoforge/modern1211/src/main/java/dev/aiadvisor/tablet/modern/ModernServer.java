@@ -8,6 +8,8 @@ import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import dev.aiadvisor.tablet.AdvisorRuntime;
+import dev.aiadvisor.tablet.GameStarterTablet;
+import dev.aiadvisor.tablet.fan.GameTabletReactions;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -27,11 +29,13 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.storage.LevelResource;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
 import net.neoforged.neoforge.event.OnDatapackSyncEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerContainerEvent;
+import net.neoforged.neoforge.event.entity.item.ItemTossEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
@@ -72,10 +76,13 @@ final class ModernServer {
         bus.addListener(ModernServer::start);
         bus.addListener(ModernServer::stop);
         bus.addListener(ModernServer::craft);
+        bus.addListener(ModernServer::starterLogin);
         bus.addListener(ModernServer::tickPlayer);
         bus.addListener(ModernServer::tickServer);
         bus.addListener(ModernServer::tickEntity);
         bus.addListener(ModernServer::openContainer);
+        bus.addListener(ModernServer::tabletContainerClosed);
+        bus.addListener(EventPriority.LOWEST, ModernServer::tabletTossed);
         bus.addListener(ModernServer::loadChunk);
         bus.addListener(ModernServer::reload);
         bus.addListener(ModernServer::logout);
@@ -467,8 +474,21 @@ final class ModernServer {
             if (state != null) {
                 closeHeld(state, player, false);
                 state.budgets.remove(player.getUUID());
+                state.tabletReactions.forget(player.getUUID());
             }
         }
+    }
+
+    private static void starterLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        State state = state(player);
+        if (state != null) grantStarter(state, player);
+    }
+
+    private static void grantStarter(State state, ServerPlayer player) {
+        if (blockedHostClaim(player)) return;
+        state.starter.grant(state.runtime, player, ModernTablet.TABLET.get(),
+                (stack, owner, tablet) -> bind(stack, new Identity(owner, tablet)));
     }
 
     private static void startTracking(PlayerEvent.StartTracking event) {
@@ -489,6 +509,7 @@ final class ModernServer {
         Held held = state.held.get(player.getUUID());
         if (held != null && !valid(state, player, held)) closeHeld(state, player, true);
         if (player.tickCount % 10 != 0) return;
+        if (player.tickCount % 20 == 0) grantStarter(state, player);
 
         // Retain a held instance before scanning the remaining slots; slot order is deterministic.
         Set<Identity> seen = new HashSet<>();
@@ -508,6 +529,8 @@ final class ModernServer {
                     && !seen.add(id);
             if (stale(state, stack) || duplicate) inventory.setItem(i, ItemStack.EMPTY);
         }
+        if (!blockedHostClaim(player))
+            state.tabletReactions.sample(player, player.containerMenu, stack -> reactionIdentity(state, player, stack));
     }
 
     private static void tickEntity(EntityTickEvent.Post event) {
@@ -538,6 +561,26 @@ final class ModernServer {
             }
         }
         if (changed) menu.broadcastChanges();
+        if (!blockedHostClaim(player))
+            state.tabletReactions.sample(player, menu, stack -> reactionIdentity(state, player, stack));
+    }
+
+    private static UUID reactionIdentity(State state, ServerPlayer player, ItemStack stack) {
+        Identity id = identity(stack);
+        return id != null && player.getUUID().equals(id.owner) && state.runtime.isActive(id.owner, id.tablet)
+                ? id.tablet : null;
+    }
+
+    private static void tabletTossed(ItemTossEvent event) {
+        if (!(event.getPlayer() instanceof ServerPlayer player) || blockedHostClaim(player)) return;
+        State state = state(player);
+        if (state != null) state.tabletReactions.dropped(player, reactionIdentity(state, player, event.getEntity().getItem()));
+    }
+
+    private static void tabletContainerClosed(PlayerContainerEvent.Close event) {
+        if (!(event.getEntity() instanceof ServerPlayer player) || blockedHostClaim(player)) return;
+        State state = state(player);
+        if (state != null) state.tabletReactions.sample(player, event.getContainer(), stack -> reactionIdentity(state, player, stack));
     }
 
     private static void loadChunk(ChunkEvent.Load event) {
@@ -636,6 +679,8 @@ final class ModernServer {
     private static final class State {
         final MinecraftServer server;
         final AdvisorRuntime runtime;
+        final GameStarterTablet starter = new GameStarterTablet();
+        final GameTabletReactions tabletReactions = new GameTabletReactions();
         final Map<UUID, Held> held = new HashMap<>();
         final Map<UUID, Crafted> pendingCrafts = new HashMap<>();
         final Map<UUID, Budget> budgets = new HashMap<>();

@@ -9,6 +9,8 @@ import dev.aiadvisor.tablet.PersonalLanAi;
 import dev.aiadvisor.tablet.recipe.RecipePreview;
 import dev.aiadvisor.tablet.structure.Blueprint;
 import dev.aiadvisor.tablet.fan.FanDialogue;
+import dev.aiadvisor.tablet.fan.FanEmotions;
+import dev.aiadvisor.tablet.fan.FanPrankPulse;
 import dev.aiadvisor.tablet.ai.AiClient;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -52,7 +54,8 @@ public final class TabletScreen extends Screen {
     private static final String[] PROVIDERS = {"openai", "gemini", "claude", "ollama", "lmstudio", "qwen", "deepseek"};
     private static final String[] PROVIDER_LABELS = {"OpenAI compatible", "Gemini", "Claude", "Ollama", "LM Studio", "Qwen (DashScope)", "DeepSeek"};
     private static final String GEMINI_KEYS = "https://aistudio.google.com/app/apikey";
-    private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3, MODELS = 4, GEMINI_HELP = 5, STRUCTURES = 6;
+    private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3, MODELS = 4, GEMINI_HELP = 5, STRUCTURES = 6, EMOTIONS = 7;
+    private final List<FanEmotions.Point> emotions = new ArrayList<>();
     private final Consumer<String> sender;
     private final String session;
     private final PersonalLanAi personal;
@@ -185,6 +188,10 @@ public final class TabletScreen extends Screen {
                         fanMood=FanDialogue.Mood.parse(str(message,"mood","calm"));
                     received.add(new Entry(str(message, "role", "assistant"), limited(str(message, "text", ""), 12000), recipeList(message), FanDialogue.ids(message.get("structures"))));
                 }
+                if(page==0 && data.has("emotions")){
+                    emotions.clear();
+                    emotions.addAll(FanEmotions.decode(data.get("emotions")));
+                }
                 int oldHeight = contentHeight;
                 if (page == 0) timeline.clear();
                 timeline.addAll(0, received);
@@ -214,6 +221,7 @@ public final class TabletScreen extends Screen {
                 if (!answer.isBlank()) append(new Entry("assistant", limited(answer, 12000), recipeList(data),
                     FanDialogue.ids(data.get("structures"))));
                 if(data.has("mood")){
+                    FanEmotions.append(emotions,FanEmotions.parse(data));
                     fanMood=FanDialogue.Mood.parse(str(data,"mood","calm"));
                     FanPortrait.react(fanMood);
                 }
@@ -313,7 +321,7 @@ public final class TabletScreen extends Screen {
             return;
         }
 
-        int tabWidth = Math.max(33, (bodyR - bodyL - 12) / 4);
+        int tabWidth = Math.max(22, (bodyR - bodyL - 16) / 5);
         addButton(bodyL, top + 27, tabWidth, 18, tr("Chat", "Чат"), () -> changeTab(CHAT)).active = tab != CHAT;
         addButton(bodyL + tabWidth + 4, top + 27, tabWidth, 18, tr("AI settings", "Настройки ИИ"),
             () -> changeTab(SETTINGS)).active = tab != SETTINGS && tab != CREDENTIALS && tab != MODELS && tab != GEMINI_HELP;
@@ -322,13 +330,16 @@ public final class TabletScreen extends Screen {
         addButton(bodyL + 3 * (tabWidth + 4), top + 27, tabWidth, 18, tr("Structures", "Схемы"),
             () -> changeTab(STRUCTURES)).active = tab != STRUCTURES;
 
+        addButton(bodyL + 4 * (tabWidth + 4), top + 27, tabWidth, 18, tr("Rika", "Рика"),
+            () -> changeTab(EMOTIONS)).active = tab != EMOTIONS;
+
         if (tab == CHAT) buildChat();
         else if (tab == SETTINGS) buildSettings();
         else if (tab == CREDENTIALS) buildCredentials();
         else if (tab == MODELS) buildModels();
         else if (tab == GEMINI_HELP) buildGeminiHelp();
         else if (tab == STRUCTURES) buildStructures();
-        else buildContext();
+        else if (tab != EMOTIONS) buildContext();
         updateButtons();
     }
 
@@ -1034,10 +1045,12 @@ public final class TabletScreen extends Screen {
             result.add("recipes", selected);
             result.add("structures", structures);
             result.addProperty("mood",turn.mood().key());
+            if(turn.relationship()!=null)result.addProperty("relationship",turn.relationship().key());
             onPacket("result", result);
-            personal.remember(question, turn.text(), selected, structures, turn.mood().key());
+            personal.remember(question, turn.text(), selected, structures, turn.mood().key(),turn.relationship());
             boolean cosmetic = turn.action()!=null && java.util.Set.of("title","scene").contains(turn.action().kind());
-            if (cosmetic || !turn.music().isEmpty()) send("fanCosmetic", o -> {
+            send("fanCosmetic", o -> {
+                o.addProperty("mood",turn.mood().key());
                 if(cosmetic)o.add("action",turn.action().wire());
                 if(!turn.music().isEmpty())o.addProperty("music",turn.music());
             });
@@ -1298,6 +1311,7 @@ public final class TabletScreen extends Screen {
             else if (tab == MODELS) renderModels(g);
             else if (tab == GEMINI_HELP) renderGeminiHelp(g);
             else if (tab == STRUCTURES) renderStructures(g, mouseX, mouseY);
+            else if (tab == EMOTIONS) FanEmotionChart.draw(g,font,bodyL,bodyT,bodyR,bodyB,mouseX,mouseY,emotions);
             else renderContext(g);
         } else {
             int y = bodyT + 7;
@@ -1538,6 +1552,16 @@ public final class TabletScreen extends Screen {
         if(data.has("fanMusic"))FanSoundtrack.request(str(data,"fanMusic",""));
         if(bool(data,"fanFake",false))fanFakeTicks=92;
         FanDialogue.Action overlay=FanDialogue.action(data.get("fanOverlay"));
+        String scene=str(data,"fanScene","");
+        String style=FanPrankPulse.style(scene);
+        String event=str(data,"fanEvent","");
+        if(overlay==null && !style.isEmpty())
+            overlay=new FanDialogue.Action("title",style,
+                Component.translatable("fan.ai_advisor_tablet.scene."+scene).getString(),0);
+        style=FanPrankPulse.worldFeedbackStyle(event);
+        if(overlay==null && !style.isEmpty())
+            overlay=new FanDialogue.Action("title",style,
+                Component.translatable("fan.ai_advisor_tablet.event."+event).getString(),0);
         if(overlay!=null && overlay.kind().equals("title") && !overlay.text().isBlank()){
             fanOverlay=overlay;
             fanOverlayTicks=65;

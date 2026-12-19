@@ -57,8 +57,9 @@ public final class FanWelcomeScreen extends Screen {
         g.fill(width/2-half,y-75,width/2+half,y+(worldOption?111:86),0xff2b1835);
         g.fill(width/2-half,y-75,width/2+half,y-73,0xfff8a9da);
         g.drawCenteredString(font,title,width/2,y-59,0xfff8a9da);
+        g.drawCenteredString(font,Component.translatable("fan.ai_advisor_tablet.welcome.adult"),width/2,y-46,0xffffc884);
         var lines=font.split(Component.translatable(worldOption?"fan.ai_advisor_tablet.welcome.help_world":"fan.ai_advisor_tablet.welcome.help"),Math.max(25,half*2-24));
-        int by=y-39;
+        int by=y-32;
         for(var line:lines){
             if(by>=y+30)break;
             g.drawCenteredString(font,line,width/2,by,0xffece1f1);

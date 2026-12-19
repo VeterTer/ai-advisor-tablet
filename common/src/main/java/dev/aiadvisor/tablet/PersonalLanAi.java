@@ -1,5 +1,6 @@
 package dev.aiadvisor.tablet;
 
+import dev.aiadvisor.tablet.fan.FanEmotions;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -122,8 +123,17 @@ public final class PersonalLanAi implements AutoCloseable {
     public CompletableFuture<String> ask(String user, String context) {
         return operation(true, (cfg, key) -> {
             List<AiClient.Line> conversation = new ArrayList<>();
+            String lastRelationship="";
             try {
                 JsonArray saved = history(load());
+                for(int i=saved.size()-1;i>=0;i--){
+                    JsonElement row=saved.get(i);
+                    if(!row.isJsonObject())continue;
+                    var object=row.getAsJsonObject();
+                    if(!"assistant".equals(text(object,"role","",12)))continue;
+                    var previous=FanEmotions.relationship(text(object,"relationship","",16));
+                    if(previous.isPresent()){lastRelationship=previous.get().key();break;}
+                }
                 for (int i = Math.max(0, saved.size() - 12); i < saved.size(); i++) {
                     JsonElement row = saved.get(i);
                     if (!row.isJsonObject()) continue;
@@ -139,7 +149,8 @@ public final class PersonalLanAi implements AutoCloseable {
             conversation.add(new AiClient.Line("user", redact(user, key)));
             var filtered = new AiClient.Config(cfg.provider(), cfg.endpoint(), cfg.model(), cfg.temperature(),
                     redact(cfg.systemPrompt(), key));
-            return ai.ask(filtered, key, conversation, redact(context, key));
+            String relationshipContext=lastRelationship.isEmpty()?"":" Previously reported fictional relationship: "+lastRelationship+".";
+            return ai.ask(filtered, key, conversation, redact(context, key)+relationshipContext);
         });
     }
 
@@ -154,6 +165,7 @@ public final class PersonalLanAi implements AutoCloseable {
             data.addProperty("page", page);
             data.addProperty("hasMore", start > 0);
             data.add("messages", messages);
+            if (page==0) data.add("emotions",FanEmotions.summarize(all));
             return data;
         });
     }
@@ -163,6 +175,11 @@ public final class PersonalLanAi implements AutoCloseable {
     }
 
     public CompletableFuture<Void> remember(String question, String answer, JsonArray recipes, JsonArray structures, String mood) {
+        return remember(question,answer,recipes,structures,mood,null);
+    }
+
+    public CompletableFuture<Void> remember(String question, String answer, JsonArray recipes, JsonArray structures, String mood,
+                                             FanEmotions.Relationship relationship) {
         final JsonArray storedCards = new JsonArray();
         // Keep complete cards, including their slot coordinates, within the local history budget.
         int bytes = 2;
@@ -182,6 +199,7 @@ public final class PersonalLanAi implements AutoCloseable {
             var saved=line("assistant", redact(answer, key), storedCards);
             saved.add("structures",structures.deepCopy());
             saved.addProperty("mood",mood);
+            if(relationship!=null)saved.addProperty("relationship",relationship.key());
             history.add(saved);
             while (history.size() > HISTORY_SIZE) history.remove(0);
             profile.add("history", history);

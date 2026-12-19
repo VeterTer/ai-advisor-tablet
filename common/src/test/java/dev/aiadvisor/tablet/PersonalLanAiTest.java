@@ -59,7 +59,8 @@ class PersonalLanAiTest {
             assertEquals("Use copper ingots.", personal.ask("How? " + KEY, "Crafting context").get(5, TimeUnit.SECONDS));
             assertTrue(submitted.get().contains("Crafting context"));
             assertFalse(submitted.get().contains(KEY));
-            personal.remember("How? " + KEY, "Use copper ingots.", new JsonArray()).get(3, TimeUnit.SECONDS);
+            personal.remember("How? " + KEY, "Use copper ingots.",new JsonArray(),new JsonArray(),"flustered",
+                dev.aiadvisor.tablet.fan.FanEmotions.Relationship.TRUSTING).get(3,TimeUnit.SECONDS);
         } finally {
             mock.stop(0);
         }
@@ -68,7 +69,11 @@ class PersonalLanAiTest {
         try (PersonalLanAi reopened = new PersonalLanAi(game, owner, origin, new AiClient(true));
              PersonalLanAi other = new PersonalLanAi(game, UUID.randomUUID(), origin, new AiClient(true))) {
             assertTrue(reopened.loadSettings().get(3, TimeUnit.SECONDS).get("hasKey").getAsBoolean());
-            assertEquals(2, reopened.historyPage(0).get(3, TimeUnit.SECONDS).getAsJsonArray("messages").size());
+            var page=reopened.historyPage(0).get(3,TimeUnit.SECONDS);
+            assertEquals(2,page.getAsJsonArray("messages").size());
+            assertEquals("trusting",page.getAsJsonArray("emotions").get(0).getAsJsonObject().get("relationship").getAsString());
+            assertEquals(0,other.historyPage(0).get(3,TimeUnit.SECONDS).getAsJsonArray("emotions").size());
+            assertFalse(reopened.historyPage(1).get(3,TimeUnit.SECONDS).has("emotions"));
             assertFalse(other.loadSettings().get(3, TimeUnit.SECONDS).get("hasKey").getAsBoolean());
             assertEquals(0, other.historyPage(0).get(3, TimeUnit.SECONDS).getAsJsonArray("messages").size());
             assertEquals("MODEL_REQUIRED", assertInstanceOf(AiClient.Failure.class,

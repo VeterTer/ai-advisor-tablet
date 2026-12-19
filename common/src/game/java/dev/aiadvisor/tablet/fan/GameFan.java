@@ -32,6 +32,11 @@ import net.minecraft.world.level.GameRules;
 public final class GameFan {
     private enum Mode { CHAT, SHOW, SANDBOX }
     private record Prop(WeakReference<Entity> entity, long expires) {}
+    private static final class Moments {
+        final FanPrankPulse pulse=new FanPrankPulse();
+        long nextTurn, nextVisual;
+        int recentVisuals;
+    }
     private static final Map<MinecraftServer,WorldRules> WORLDS=new WeakHashMap<>();
     private static final class WorldRules {
         Mode mode=Mode.CHAT;
@@ -73,6 +78,7 @@ public final class GameFan {
             }
         }
         final Map<UUID,Long> cooldown=new HashMap<>();
+        final Map<ServerPlayer,Moments> moments=new WeakHashMap<>();
         final List<Prop> props=new ArrayList<>();
     }
     private GameFan() {}
@@ -109,6 +115,7 @@ public final class GameFan {
         r.mode=mode;
         r.save();
         if(mode!=Mode.SANDBOX)discardProps(r);
+        if(mode==Mode.CHAT)r.moments.clear();
         if(mode==Mode.CHAT)source.getServer().getPlayerList().getPlayers().forEach(p->toPlayer.accept(p,restoreMusic()));
         source.sendSuccess(()->Component.literal("Fan Edition: "+mode.name().toLowerCase(Locale.ROOT)),false);
         return 1;
@@ -120,6 +127,7 @@ public final class GameFan {
         boolean first=!r.optIn.containsKey(id);
         if(first&&r.optIn.size()>=4096)return 0;
         r.optIn.put(id,!enabled);
+        if(enabled)r.moments.remove(p);
         if(!enabled&&first&&localHost.test(p)&&r.mode==Mode.CHAT)r.mode=Mode.SANDBOX;
         r.save();
         p.sendSystemMessage(Component.translatable(enabled?"fan.ai_advisor_tablet.quiet.on":"fan.ai_advisor_tablet.quiet.off"));
@@ -152,6 +160,13 @@ public final class GameFan {
         return !player.isSpectator()&&!rules(player.server).optIn.containsKey(player.getUUID());
     }
 
+    /** Playful responses require both the host's world mode and this player's opt-in. */
+    public static boolean canShow(ServerPlayer player) {
+        if (!player.isAlive() || player.isSpectator()) return false;
+        var settings = rules(player.server);
+        return settings.mode != Mode.CHAT && settings.mayShow(player.getUUID());
+    }
+
     public static void tick(MinecraftServer server){
         WorldRules r=WORLDS.get(server);
         if(r==null||server.getTickCount()%20!=0)return;
@@ -181,9 +196,10 @@ public final class GameFan {
         try{o=JsonParser.parseString(answer).getAsJsonObject();}catch(RuntimeException bad){return answer;}
         JsonElement raw=o.remove("fanAction");
         JsonElement music=o.remove("fanMusic");
-        if(raw==null&&music==null)return answer;
+        JsonElement mood=o.get("mood");
+        if(raw==null&&music==null&&mood==null)return answer;
         if(music!=null)offerMusic(player,music,o);
-        offer(player,FanDialogue.action(raw),device,canMutate,o);
+        react(player,FanDialogue.action(raw),mood,device,canMutate,o);
         return o.toString();
     }
 
@@ -193,7 +209,9 @@ public final class GameFan {
         response.addProperty("op","fanNotice");
         response.add("session",request.get("session"));
         offerMusic(player,request.get("music"),response);
-        offer(player,FanDialogue.action(request.get("action")),ItemStack.EMPTY,false,response);
+        var action=FanDialogue.action(request.get("action"));
+        if(action!=null && !(action.kind().equals("title") || action.kind().equals("scene")))action=null;
+        react(player,action,request.get("mood"),ItemStack.EMPTY,false,response);
         return response;
     }
 
@@ -207,37 +225,72 @@ public final class GameFan {
         if(!track.isEmpty())response.addProperty("fanMusic",track);
     }
 
-    private static void offer(ServerPlayer player,FanDialogue.Action a,ItemStack device,boolean canMutate,JsonObject reply){
-        if(a==null||!player.isAlive()||player.isSpectator())return;
+    private static void react(ServerPlayer player,FanDialogue.Action action,JsonElement mood,
+                              ItemStack device,boolean canMutate,JsonObject reply){
+        if(!canShow(player))return;
         var r=rules(player.server);
-        var holder=player.getUUID();
+        var moment=r.moments.computeIfAbsent(player,ignored->new Moments());
         long now=player.server.getTickCount();
-        if(r.mode==Mode.CHAT||!r.mayShow(holder)||r.cooldown.getOrDefault(holder,0L)>now)return;
+        if(now<moment.nextTurn)return;
+        moment.nextTurn=now+20;
+        FanDialogue.Mood feeling = mood != null && mood.isJsonPrimitive() && mood.getAsJsonPrimitive().isString()
+                ? FanDialogue.Mood.parse(mood.getAsString()) : null;
+        FanDialogue.Action fallback = feeling == null ? null : moment.pulse.next(feeling);
+        if (offer(player,action,device,canMutate,reply,r,moment,now)) {
+            moment.pulse.performed();
+        } else if (fallback != null) {
+            // An explicit model action has priority. Personal LAN clients can never cause
+            // a server-side effect with their locally generated mood or their scene requests.
+            FanDialogue.Action accent = canMutate && r.mode == Mode.SANDBOX
+                    ? FanPrankPulse.sandboxAccent(feeling, moment.recentVisuals) : null;
+            if (offer(player,accent,device,canMutate,reply,r,moment,now)
+                    || offer(player,fallback,ItemStack.EMPTY,false,reply,r,moment,now)) {
+                moment.pulse.performed();
+            }
+        }
+    }
+
+    private static boolean offer(ServerPlayer player,FanDialogue.Action a,ItemStack device,boolean canMutate,
+                                 JsonObject reply,WorldRules r,Moments moment,long now){
+        if(a==null)return false;
+        var holder=player.getUUID();
         if(a.kind().equals("scene")&&a.value().equals("fake_wipe")){
+            if(r.cooldown.getOrDefault(holder,0L)>now)return false;
             if(canMutate&&r.mode==Mode.SANDBOX&&r.worldOptIn&&privateSolo(player.server)){
                 r.cooldown.put(holder,now+6000);
                 reply.addProperty("fanFake",true);
+                return true;
             }
-            return;
+            return false;
         }
         if(a.kind().equals("title")||a.kind().equals("scene")){
-            r.cooldown.put(holder,now+120);
+            if(now<moment.nextVisual)return false;
+            moment.nextVisual=now+100;
+            moment.recentVisuals=Math.min(2,moment.recentVisuals+1);
             if(a.kind().equals("title")) {
                 title(player,a.value(),Component.literal(a.text()));
                 reply.add("fanOverlay",a.wire());
-            } else scene(player,a.value());
-            return;
+            } else {
+                scene(player,a.value());
+                reply.addProperty("fanScene",a.value());
+            }
+            return true;
         }
+        if(r.cooldown.getOrDefault(holder,0L)>now)return false;
         boolean sandbox=r.mode==Mode.SANDBOX, optedIn=r.mayShow(holder);
         boolean global=FanWorldPolicy.permitsGlobal(sandbox,optedIn,canMutate,privateSolo(player.server),r.worldOptIn,a);
         if(device.isEmpty() || !global && !FanWorldPolicy.permitsWorldAction(sandbox,optedIn,canMutate,
-                player.server.isHardcore(),a))return;
+                player.server.isHardcore(),a))return false;
         r.cooldown.put(holder,now+FanWorldPolicy.cooldown(a));
         try {
             if(global)runGlobal(player.server,a);
-            else run(player,a,r);
+            else if(!run(player,a,r))return false;
+            moment.recentVisuals=0;
+            reply.addProperty("fanEvent",a.kind());
+            return true;
         } catch(RuntimeException rejected) {
             // Other mods may veto an operation; a prank must not disrupt server ticks.
+            return false;
         }
     }
 
@@ -345,10 +398,7 @@ public final class GameFan {
             default->ParticleTypes.HEART;
         };
         p.serverLevel().sendParticles(p,particle,false,p.getX(),p.getY()+1.2,p.getZ(),12,.55,.45,.55,.001);
-        String style=switch(scene){
-            case "ominous"->"glitch";case "sparks"->"scold";case "hearts"->"rose";
-            case "spotlight"->"quiet";default->"victory";
-        };
+        String style=FanPrankPulse.style(scene);
         title(p,style,Component.translatable("fan.ai_advisor_tablet.scene."+scene));
     }
 }

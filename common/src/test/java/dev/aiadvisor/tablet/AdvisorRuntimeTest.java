@@ -33,6 +33,15 @@ class AdvisorRuntimeTest {
         op(r,who,id,Map.of("op","open","local",local));
         return take("opened").get("session").getAsString();
     }
+    private void awaitIndex(AdvisorRuntime r, UUID holder, UUID id, String session) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        do {
+            op(r,holder,id,Map.of("op","index","session",session));
+            if (take("index").get("revision").getAsInt() != 0) return;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        fail("Recipe index did not become ready");
+    }
     @Test void blueprintsWorkWithoutApiCredentialsAndRespectSession() throws Exception {
         try (var runtime=new AdvisorRuntime(world)) {
             UUID id=runtime.activate(owner);
@@ -99,7 +108,12 @@ class AdvisorRuntimeTest {
             try(e){
                 body.set(new String(e.getRequestBody().readAllBytes(),UTF_8));
                 header.set(e.getRequestHeaders().getFirst("Authorization"));
-                byte[] b=("{\"choices\":[{\"message\":{\"content\":\"Н-не для меня. Скрафти minecraft:copper_ingot. "+key+"\"}}]}").getBytes(UTF_8);
+                String line = body.get().contains("Я нашёл медный слиток.")
+                    ? "Мне нравится медь. minecraft:copper_ingot!\n[[FAN]]{\"recipes\":[\"custom:loaded_recipe\"]}"
+                    : "Н-не для меня. Скрафти minecraft:copper_ingot. " + key
+                        + "\n[[FAN]]{\"mood\":\"flustered\",\"relationship\":\"trusting\"}";
+                byte[] b = GSON.toJson(Map.of("choices",List.of(Map.of("message",Map.of("content",line)))))
+                    .getBytes(UTF_8);
                 e.getResponseHeaders().set("Content-Type","application/json");
                 e.sendResponseHeaders(200,b.length);e.getResponseBody().write(b);
             }
@@ -130,11 +144,7 @@ class AdvisorRuntimeTest {
             op(runtime,owner,id,Map.of("op","settings","session",session,"model","fake-model"));
             assertEquals("fake-model",take("settings").get("model").getAsString());
             runtime.replaceIndex(List.of(new AdvisorRuntime.Recipe("custom:loaded_recipe","minecraft:crafting","minecraft:copper_ingot","Copper Ingot",List.of("minecraft:copper_block"))),List.of("Example Mod"));
-            JsonObject index;
-            do {
-                op(runtime,owner,id,Map.of("op","index","session",session));
-                index=take("index");
-            } while(index.get("revision").getAsInt()==0);
+            awaitIndex(runtime,owner,id,session);
             op(runtime,owner,id,Map.of("op","chat","session",session,"text","Как получить медный слиток?",
                     "itemHints",List.of("minecraft:copper_ingot","unverified:no_recipe","https://invalid")));
             JsonObject result=take("result");
@@ -143,9 +153,17 @@ class AdvisorRuntimeTest {
             assertTrue(body.get().contains("custom:loaded_recipe"));assertFalse(body.get().contains(key));
             assertFalse(result.toString().contains(key));
             op(runtime,owner,id,Map.of("op","history","session",session));
-            var archive=take("history").getAsJsonArray("messages");
+            var page=take("history");
+            var archive=page.getAsJsonArray("messages");
+            assertEquals("trusting",result.get("relationship").getAsString());
+            assertEquals("trusting",page.getAsJsonArray("emotions").get(0).getAsJsonObject().get("relationship").getAsString());
+            op(runtime,owner,id,Map.of("op","history","session",session,"page",1));
+            assertFalse(take("history").has("emotions"));
             assertEquals(2,archive.size());
             assertEquals("custom:loaded_recipe",archive.get(1).getAsJsonObject().getAsJsonArray("recipes").get(0)
+                    .getAsJsonObject().get("id").getAsString());
+            op(runtime,owner,id,Map.of("op","chat","session",session,"text","/recipe minecraft:copper_ingot"));
+            assertEquals("custom:loaded_recipe",take("result").getAsJsonArray("recipes").get(0)
                     .getAsJsonObject().get("id").getAsString());
             runtime.disconnect(owner);
             op(runtime,guest,id,Map.of("op","open","local",false,"borrowed",true));
@@ -156,17 +174,25 @@ class AdvisorRuntimeTest {
             assertFalse(lan.toString().contains(key));
             String guestSession=lan.get("session").getAsString();
             op(runtime,guest,id,Map.of("op","history","session",guestSession));
-            assertEquals(0,take("history").getAsJsonArray("messages").size());
+            var emptyGuestHistory=take("history");
+            assertEquals(0,emptyGuestHistory.getAsJsonArray("messages").size());
+            assertEquals(0,emptyGuestHistory.getAsJsonArray("emotions").size());
             op(runtime,guest,id,Map.of("op","models","session",guestSession));
             assertEquals("FORBIDDEN",take("error").get("code").getAsString());
             AdvisorRuntime.stageLocalKey(UUID.fromString(guestSession),"guest-attempted-override");
             op(runtime,guest,id,Map.of("op","settings","session",guestSession,"applyStagedKey",true));
             assertFalse(take("settings").get("canSaveKey").getAsBoolean());
             Thread.sleep(2550);
-            op(runtime,guest,id,Map.of("op","chat","session",guestSession,"text","LAN guest question"));
-            assertFalse(take("result").toString().contains(key));
+            op(runtime,guest,id,Map.of("op","chat","session",guestSession,"text","Я нашёл медный слиток.",
+                    "itemHints",List.of("minecraft:copper_ingot")));
+            JsonObject smallTalk = take("result");
+            assertEquals("Мне нравится медь. minecraft:copper_ingot!",smallTalk.get("text").getAsString());
+            assertTrue(smallTalk.getAsJsonArray("recipes").isEmpty());
             assertEquals("Bearer "+key,header.get());
-            assertTrue(body.get().contains("LAN guest question"));
+            assertTrue(body.get().contains("custom:loaded_recipe")); // Indexed, but not displayed.
+            op(runtime,guest,id,Map.of("op","history","session",guestSession));
+            assertTrue(take("history").getAsJsonArray("messages").get(1).getAsJsonObject()
+                    .getAsJsonArray("recipes").isEmpty());
 
         }finally{
             mock.stop(0);System.setProperty("user.home",home);
@@ -203,6 +229,7 @@ class AdvisorRuntimeTest {
             String token=opened.get("session").getAsString();
             op(runtime,owner,id,Map.of("op","settings","session",token,"provider","deepseek","applyStagedKey",true));
             assertEquals("LOCAL_PROFILE",take("error").get("code").getAsString());
+            awaitIndex(runtime,owner,id,token);
             runtime.handle(owner,owner,id,GSON.toJson(Map.of("op","personalContext","session",token,"text","Copper",
                     "requestId",requestId,"shareInventory",true)), "player-inventory-secret",
                     json->replies.add(JsonParser.parseString(json).getAsJsonObject()));

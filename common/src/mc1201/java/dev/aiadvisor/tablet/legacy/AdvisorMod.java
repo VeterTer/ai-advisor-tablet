@@ -1,6 +1,8 @@
 package dev.aiadvisor.tablet.legacy;
 
 import dev.aiadvisor.tablet.AdvisorRuntime;
+import dev.aiadvisor.tablet.GameStarterTablet;
+import dev.aiadvisor.tablet.fan.GameTabletReactions;
 import com.mojang.logging.LogUtils;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -40,6 +42,7 @@ import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.BuildCreativeModeTabContentsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
+import net.minecraftforge.event.entity.item.ItemTossEvent;
 import net.minecraftforge.event.entity.player.PlayerContainerEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.level.ChunkEvent;
@@ -47,6 +50,7 @@ import net.minecraftforge.event.server.ServerAboutToStartEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
@@ -173,6 +177,14 @@ public final class AdvisorMod {
     }
 
     @SubscribeEvent
+    public void starterLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            ServerState state = state(player.server);
+            if (state != null) state.grantStarter(player);
+        }
+    }
+
+    @SubscribeEvent
     public void crafted(PlayerEvent.ItemCraftedEvent event) {
         if (!(event.getEntity() instanceof ServerPlayer player) || player.isSpectator() || blockedHostClaim(player)) return;
         ServerState state = state(player.server);
@@ -216,6 +228,22 @@ public final class AdvisorMod {
             state.adoptCraft(item);
             if (state.invalid(item)) slot.set(ItemStack.EMPTY);
         }
+        if (!blockedHostClaim(player))
+            state.tabletReactions.sample(player, event.getContainer(), stack -> state.reactionIdentity(player, stack));
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void tabletTossed(ItemTossEvent event) {
+        if (!(event.getPlayer() instanceof ServerPlayer player) || blockedHostClaim(player)) return;
+        ServerState state = state(player.server);
+        if (state != null) state.tabletReactions.dropped(player, state.reactionIdentity(player, event.getEntity().getItem()));
+    }
+
+    @SubscribeEvent
+    public void tabletContainerClosed(PlayerContainerEvent.Close event) {
+        if (!(event.getEntity() instanceof ServerPlayer player) || blockedHostClaim(player)) return;
+        ServerState state = state(player.server);
+        if (state != null) state.tabletReactions.sample(player, event.getContainer(), stack -> state.reactionIdentity(player, stack));
     }
 
     @SubscribeEvent
@@ -265,7 +293,12 @@ public final class AdvisorMod {
         }
         if (server.getTickCount() % 5 != 0) return;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (server.getTickCount() % 20 == 0) state.prunePlayer(player);
+            if (now % 20 == 0) {
+                state.prunePlayer(player);
+                state.grantStarter(player);
+            }
+            if (now % 10 == 0 && !blockedHostClaim(player))
+                state.tabletReactions.sample(player, player.containerMenu, stack -> state.reactionIdentity(player, stack));
             LegacyNetwork.checkSession(player, state);
         }
     }
@@ -283,6 +316,7 @@ public final class AdvisorMod {
         if (state != null) {
             LegacyNetwork.close(player, state, false);
             state.packetBudgets.remove(player.getUUID());
+            state.tabletReactions.forget(player.getUUID());
         }
     }
 
@@ -296,6 +330,8 @@ public final class AdvisorMod {
 
     static final class ServerState {
         final AdvisorRuntime runtime;
+        private final GameStarterTablet starter = new GameStarterTablet();
+        private final GameTabletReactions tabletReactions = new GameTabletReactions();
         final Map<UUID, LegacyNetwork.HeldSession> sessions = new HashMap<>();
         final Map<UUID, LegacyNetwork.Budget> packetBudgets = new HashMap<>();
         final ArrayDeque<LevelChunk> pendingChunks = new ArrayDeque<>();
@@ -307,6 +343,17 @@ public final class AdvisorMod {
         boolean reloadQueued;
 
         ServerState(AdvisorRuntime runtime) { this.runtime = runtime; }
+
+        void grantStarter(ServerPlayer player) {
+            if (!blockedHostClaim(player)) starter.grant(runtime, player, TABLET.get(), TabletItem::bind);
+        }
+
+        UUID reactionIdentity(ServerPlayer player, ItemStack stack) {
+            if (!stack.is(TABLET.get())) return null;
+            var id = TabletItem.read(stack);
+            return id != null && player.getUUID().equals(id.owner()) && runtime.isActive(id.owner(), id.tablet())
+                    ? id.tablet() : null;
+        }
 
         boolean invalid(ItemStack stack) {
             if (!stack.is(TABLET.get()) || !TabletItem.hasIdentityData(stack)) return false;

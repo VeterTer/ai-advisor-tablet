@@ -4,6 +4,7 @@ import com.google.gson.*;
 import dev.aiadvisor.tablet.ai.AiClient;
 import dev.aiadvisor.tablet.structure.Blueprint;
 import dev.aiadvisor.tablet.fan.FanDialogue;
+import dev.aiadvisor.tablet.fan.FanEmotions;
 import java.nio.file.*;
 import java.io.*;
 import java.net.URI;
@@ -20,7 +21,7 @@ public final class AdvisorRuntime implements AutoCloseable {
     private record Book(long revision,List<Recipe> recipes,List<String> mods) {}
     private record Session(UUID holder,UUID owner,UUID tablet,UUID id,boolean local,boolean borrowed,boolean authenticated,boolean personal,long expires) {}
     private record Pref(boolean context,boolean inventory) {}
-    private record StoredLine(String role,String text,List<Recipe> recipes,List<String> structures,String mood) {}
+    private record StoredLine(String role,String text,List<Recipe> recipes,List<String> structures,String mood,String relationship) {}
     private record Pending(UUID id,Session session,CompletableFuture<String> future) {}
     private record Staged(String key,long expires) {}
     private static final class Profile {
@@ -216,6 +217,15 @@ public final class AdvisorRuntime implements AutoCloseable {
         sessions.values().stream().filter(s->s.owner.equals(owner)).map(Session::holder).toList().forEach(this::disconnect);
         return id;
     }
+    /**
+     * Issue the one-time starter binding only for a player who has never owned a bound tablet
+     * in this world. The persisted binding is the marker, so existing worlds need no migration.
+     */
+    public synchronized Optional<UUID> activateStarter(UUID owner) {
+        Objects.requireNonNull(owner);
+        return closed || active.containsKey(owner) ? Optional.empty() : Optional.of(activate(owner));
+    }
+
     public synchronized boolean isActive(UUID owner,UUID tablet) {
         return !closed && owner!=null && tablet!=null && tablet.equals(active.get(owner));
     }
@@ -422,7 +432,19 @@ public final class AdvisorRuntime implements AutoCloseable {
         List<StoredLine> lines=thread(p,s.holder);
         int end=Math.max(0,lines.size()-page*PAGE),start=Math.max(0,end-PAGE);
         JsonObject o=packet("history",s);o.add("messages",JSON.toJsonTree(lines.subList(start,end)));
-        o.addProperty("page",page);o.addProperty("hasMore",start>0);send(r,o);
+        o.addProperty("page",page);o.addProperty("hasMore",start>0);
+        if(page==0) {
+            var points=new ArrayList<FanEmotions.Point>();
+            for(StoredLine line:lines) {
+                if(!"assistant".equals(line.role))continue;
+                var summary=new JsonObject();
+                summary.addProperty("mood",line.mood);
+                summary.addProperty("relationship",line.relationship);
+                FanEmotions.append(points,FanEmotions.parse(summary));
+            }
+            o.add("emotions",FanEmotions.encode(points));
+        }
+        send(r,o);
     }
     private boolean valid(Session s) {
         return s!=null&&sessions.get(s.holder)==s&&s.expires>=System.currentTimeMillis()&&isActive(s.owner,s.tablet);
@@ -653,6 +675,14 @@ public final class AdvisorRuntime implements AutoCloseable {
         if(!test){lines.addAll(saved.subList(Math.max(0,saved.size()-12),saved.size()).stream().map(line->new AiClient.Line(line.role,line.text)).toList());lines.add(new AiClient.Line("user",question));}
         String player=sharesContext(s.holder)?playerContext:"";
         String priorMood=saved.isEmpty()?"calm":Objects.toString(saved.get(saved.size()-1).mood(),"calm");
+        String lastRelationship="";
+        for(int i=saved.size()-1;i>=0;i--){
+            StoredLine old=saved.get(i);
+            if(!"assistant".equals(old.role))continue;
+            var previous=FanEmotions.relationship(old.relationship);
+            if(previous.isPresent()){lastRelationship=previous.get().key();break;}
+        }
+        final String relationshipContext=lastRelationship.isEmpty()?"":" Previously reported fictional relationship: "+lastRelationship+".";
         Book snapshot=book;
         Set<String> ids=itemHints(q);
         AiClient ai=ai(s);
@@ -666,7 +696,7 @@ public final class AdvisorRuntime implements AutoCloseable {
         if(!s.holder.equals(s.owner))dailyGuest.merge(guestPair,1,Integer::sum);
         var upstream=new java.util.concurrent.atomic.AtomicReference<CompletableFuture<String>>();
         CompletableFuture<String> call=hits.thenCompose(found->{
-            var request=test?ai.test(cfg,key):ai.ask(cfg,key,lines,context(snapshot,found,structures,player,question)+" Previous character mood: "+priorMood);
+            var request=test?ai.test(cfg,key):ai.ask(cfg,key,lines,context(snapshot,found,structures,player,question)+" Previous character mood: "+priorMood+"."+relationshipContext);
             upstream.set(request);
             return request;
         });
@@ -713,14 +743,16 @@ public final class AdvisorRuntime implements AutoCloseable {
                 JsonArray cards=FanDialogue.selectCards(JSON.toJsonTree(hits.getNow(List.of())).getAsJsonArray(),turn,question);
                 List<Recipe> archived=new ArrayList<>();
                 for(JsonElement card:cards)archived.add(JSON.fromJson(card,Recipe.class));
-                history.add(new StoredLine("user",safe(filteredUser,1500),List.of(),List.of(),""));
-                history.add(new StoredLine("assistant",safe(bounded,1500),archived,buildingCards,turn.mood().key()));
+                history.add(new StoredLine("user",safe(filteredUser,1500),List.of(),List.of(),"",null));
+                history.add(new StoredLine("assistant",safe(bounded,1500),archived,buildingCards,turn.mood().key(),
+                    turn.relationship()==null?null:turn.relationship().key()));
                 while(history.size()>STORED_LINES)history.remove(0);
                 writeLater();
                 JsonObject o=packet("result",s);o.addProperty("text",bounded);
                 o.add("recipes",cards);
                 o.add("structures",JSON.toJsonTree(buildingCards));
                 o.addProperty("mood",turn.mood().key());
+                if(turn.relationship()!=null)o.addProperty("relationship",turn.relationship().key());
                 if(turn.action()!=null)o.add("fanAction",turn.action().wire());
                 if(!turn.music().isEmpty())o.addProperty("fanMusic",turn.music());
                 send(reply,o);
