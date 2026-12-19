@@ -1,6 +1,7 @@
 package dev.aiadvisor.tablet.legacy;
 
 import dev.aiadvisor.tablet.AdvisorRuntime;
+import dev.aiadvisor.tablet.GameStarterTablet;
 import com.mojang.logging.LogUtils;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -171,6 +172,14 @@ public final class AdvisorMod {
     }
 
     @SubscribeEvent
+    public void starterLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            ServerState state = state(player.server);
+            if (state != null) state.grantStarter(player);
+        }
+    }
+
+    @SubscribeEvent
     public void crafted(PlayerEvent.ItemCraftedEvent event) {
         if (!(event.getEntity() instanceof ServerPlayer player) || player.isSpectator() || blockedHostClaim(player)) return;
         ServerState state = state(player.server);
@@ -262,7 +271,10 @@ public final class AdvisorMod {
         }
         if (server.getTickCount() % 5 != 0) return;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (server.getTickCount() % 20 == 0) state.prunePlayer(player);
+            if (now % 20 == 0) {
+                state.prunePlayer(player);
+                state.grantStarter(player);
+            }
             LegacyNetwork.checkSession(player, state);
         }
     }
@@ -287,6 +299,7 @@ public final class AdvisorMod {
 
     static final class ServerState {
         final AdvisorRuntime runtime;
+        private final GameStarterTablet starter = new GameStarterTablet();
         final Map<UUID, LegacyNetwork.HeldSession> sessions = new HashMap<>();
         final Map<UUID, LegacyNetwork.Budget> packetBudgets = new HashMap<>();
         final ArrayDeque<LevelChunk> pendingChunks = new ArrayDeque<>();
@@ -298,6 +311,10 @@ public final class AdvisorMod {
         boolean reloadQueued;
 
         ServerState(AdvisorRuntime runtime) { this.runtime = runtime; }
+
+        void grantStarter(ServerPlayer player) {
+            if (!blockedHostClaim(player)) starter.grant(runtime, player, TABLET.get(), TabletItem::bind);
+        }
 
         boolean invalid(ItemStack stack) {
             if (!stack.is(TABLET.get()) || !TabletItem.hasIdentityData(stack)) return false;

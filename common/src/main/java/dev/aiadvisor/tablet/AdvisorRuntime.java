@@ -214,6 +214,15 @@ public final class AdvisorRuntime implements AutoCloseable {
         sessions.values().stream().filter(s->s.owner.equals(owner)).map(Session::holder).toList().forEach(this::disconnect);
         return id;
     }
+    /**
+     * Issue the one-time starter binding only for a player who has never owned a bound tablet
+     * in this world. The persisted binding is the marker, so existing worlds need no migration.
+     */
+    public synchronized Optional<UUID> activateStarter(UUID owner) {
+        Objects.requireNonNull(owner);
+        return closed || active.containsKey(owner) ? Optional.empty() : Optional.of(activate(owner));
+    }
+
     public synchronized boolean isActive(UUID owner,UUID tablet) {
         return !closed && owner!=null && tablet!=null && tablet.equals(active.get(owner));
     }

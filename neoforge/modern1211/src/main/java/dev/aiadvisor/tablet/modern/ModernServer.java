@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import dev.aiadvisor.tablet.AdvisorRuntime;
+import dev.aiadvisor.tablet.GameStarterTablet;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -71,6 +72,7 @@ final class ModernServer {
         bus.addListener(ModernServer::start);
         bus.addListener(ModernServer::stop);
         bus.addListener(ModernServer::craft);
+        bus.addListener(ModernServer::starterLogin);
         bus.addListener(ModernServer::tickPlayer);
         bus.addListener(ModernServer::tickServer);
         bus.addListener(ModernServer::tickEntity);
@@ -455,6 +457,18 @@ final class ModernServer {
         }
     }
 
+    private static void starterLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        State state = state(player);
+        if (state != null) grantStarter(state, player);
+    }
+
+    private static void grantStarter(State state, ServerPlayer player) {
+        if (blockedHostClaim(player)) return;
+        state.starter.grant(state.runtime, player, ModernTablet.TABLET.get(),
+                (stack, owner, tablet) -> bind(stack, new Identity(owner, tablet)));
+    }
+
     private static void startTracking(PlayerEvent.StartTracking event) {
         if (event.getEntity() instanceof ServerPlayer observer && event.getTarget() instanceof ServerPlayer tracked) {
             State state = state(observer);
@@ -473,6 +487,7 @@ final class ModernServer {
         Held held = state.held.get(player.getUUID());
         if (held != null && !valid(state, player, held)) closeHeld(state, player, true);
         if (player.tickCount % 10 != 0) return;
+        if (player.tickCount % 20 == 0) grantStarter(state, player);
 
         // Retain a held instance before scanning the remaining slots; slot order is deterministic.
         Set<Identity> seen = new HashSet<>();
@@ -618,6 +633,7 @@ final class ModernServer {
     private static final class State {
         final MinecraftServer server;
         final AdvisorRuntime runtime;
+        final GameStarterTablet starter = new GameStarterTablet();
         final Map<UUID, Held> held = new HashMap<>();
         final Map<UUID, Crafted> pendingCrafts = new HashMap<>();
         final Map<UUID, Budget> budgets = new HashMap<>();

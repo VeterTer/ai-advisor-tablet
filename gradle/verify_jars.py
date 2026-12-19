@@ -31,6 +31,7 @@ for module, artifact, metadata, entrypoint, java_major, recipe_folder in TARGETS
             "pack.mcmeta",
             PACKAGE + entrypoint,
             PACKAGE + "AdvisorRuntime.class",
+            PACKAGE + "GameStarterTablet.class",
             PACKAGE + "PersonalLanAi.class",
             PACKAGE + "recipe/RecipePreview.class",
             PACKAGE + "client/TabletScreen.class",
