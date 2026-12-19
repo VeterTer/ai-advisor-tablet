@@ -5,6 +5,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.aiadvisor.tablet.AdvisorRuntime;
+import dev.aiadvisor.tablet.PersonalLanAi;
+import dev.aiadvisor.tablet.ai.AiClient;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -28,6 +30,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -39,13 +43,18 @@ public final class TabletScreen extends Screen {
     private static final int ACCENT = 0xff6de7d1, ALERT = 0xffffa6a6, CARD = 0xff1b2d43;
     private static final int ROW = 11;
     private static final int MAX_TIMELINE = 100;
+    private static final int MODEL_LOAD_TIMEOUT = 1200;
     private static final Pattern INLINE = Pattern.compile("\\*\\*([^\\n*]{1,180})\\*\\*|\u0060([^\\n\u0060]{1,180})\u0060|\\*([^\\n*]{1,180})\\*");
-    private static final String[] PROVIDERS = {"openai", "gemini", "claude", "ollama", "lmstudio"};
-    private static final String[] PROVIDER_LABELS = {"OpenAI compatible", "Gemini", "Claude", "Ollama", "LM Studio"};
+    private static final String[] PROVIDERS = {"openai", "gemini", "claude", "ollama", "lmstudio", "qwen", "deepseek"};
+    private static final String[] PROVIDER_LABELS = {"OpenAI compatible", "Gemini", "Claude", "Ollama", "LM Studio", "Qwen (DashScope)", "DeepSeek"};
     private static final String GEMINI_KEYS = "https://aistudio.google.com/app/apikey";
     private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3, MODELS = 4, GEMINI_HELP = 5;
     private final Consumer<String> sender;
     private final String session;
+    private final PersonalLanAi personal;
+    private CompletableFuture<?> personalChat, personalModels;
+    private int personalContextTicks, personalLookupTicks;
+    private String personalRequestId = "", personalQuestion = "";
     private final boolean ru;
     private final ClientItemHints itemHints = new ClientItemHints();
     private final List<Entry> timeline = new ArrayList<>();
@@ -77,7 +86,12 @@ public final class TabletScreen extends Screen {
         this.sender = sender;
         this.session = str(opened, "session", "");
         this.ru = Minecraft.getInstance().getLanguageManager().getSelected().startsWith("ru");
-        applySettings(opened);
+        Minecraft minecraft = Minecraft.getInstance();
+        personal = bool(opened, "personalLan", false) && bool(opened, "owner", false)
+            && !bool(opened, "borrowed", false) && minecraft.player != null
+            ? new PersonalLanAi(minecraft.gameDirectory.toPath(), minecraft.player.getUUID()) : null;
+        if (personal == null) applySettings(opened);
+        else owner = true;
         applyIndex(opened);
     }
 
@@ -92,11 +106,16 @@ public final class TabletScreen extends Screen {
                 TabletScreen screen = new TabletScreen(data, sender);
                 if (screen.session.isBlank()) return;
                 mc.setScreen(screen);
-                screen.askForHistory(0);
+                if (screen.personal == null) screen.askForHistory(0);
+                else screen.startPersonal();
                 screen.send("index", o -> {});
             } else if (mc.screen instanceof TabletScreen screen) {
                 String responseSession = str(data, "session", "");
-                if (responseSession.isEmpty() || screen.session.equals(responseSession)) screen.onPacket(op, data);
+                if (screen.personal == null) {
+                    if (responseSession.isEmpty() || screen.session.equals(responseSession)) screen.onPacket(op, data);
+                } else if (screen.session.equals(responseSession)) {
+                    screen.personalPacket(op, data);
+                }
             } else if ("error".equals(op) && str(data, "session", "").isEmpty()) {
                 TabletScreen screen = new TabletScreen(data, sender);
                 screen.revoked = str(data, "message", screen.tr("Access refused.", "Доступ запрещён."));
@@ -122,9 +141,10 @@ public final class TabletScreen extends Screen {
                     modelPage = 0;
                     manualModel = false;
                     tab = MODELS;
-                    // The server starts discovery immediately after acknowledging the saved key.
-                    modelLoadTicks = 360;
+                    // Local LAN discovery stays on this client. In the legacy flow the server starts it.
+                    modelLoadTicks = personal == null ? MODEL_LOAD_TIMEOUT : 0;
                     arrangeWidgets();
+                    if (personal != null) refreshModels();
                 } else if (afterSettingsTab >= 0) {
                     int next = afterSettingsTab;
                     afterSettingsTab = -1;
@@ -186,6 +206,7 @@ public final class TabletScreen extends Screen {
                 toast(str(data, "message", tr("Request failed.", "Запрос не выполнен.")), true);
             }
             case "revoked" -> {
+                closePersonal();
                 generating = false;
                 released = true;
                 revoked = str(data, "message", tr("The tablet session has expired.", "Сеанс планшета завершён."));
@@ -451,7 +472,7 @@ public final class TabletScreen extends Screen {
             return;
         }
         if (manualModel && modelInput != null) manualModelDraft = modelInput.getValue();
-        modelLoadTicks = 360;
+        modelLoadTicks = MODEL_LOAD_TIMEOUT;
         modelStatus = "";
         send("models", data -> {});
         if (tab == MODELS) arrangeWidgets();
@@ -501,7 +522,7 @@ public final class TabletScreen extends Screen {
         addButton(bodyL + third + 4, row, third, 16, (draftInventory ? "✓ " : "○ ") + tr("Inventory", "Инвентарь"),
             () -> { draftInventory = !draftInventory; savePrivacy(); arrangeWidgets(); }).active = draftContext;
         addButton(bodyL + 2 * (third + 4), row, third, 16, (draftGuest ? "✓ " : "○ ") + tr("Guest access", "Доступ гостям"),
-            () -> { draftGuest = !draftGuest; savePrivacy(); arrangeWidgets(); }).active = profileEditable();
+            () -> { draftGuest = !draftGuest; savePrivacy(); arrangeWidgets(); }).active = personal == null && profileEditable();
         addButton(bodyL, bodyB - 19, b, 19, tr("Refresh status", "Обновить статус"), () -> send("index", o -> {}));
         addButton(bodyL + b + 6, bodyB - 19, b, 19, tr("Rebuild recipes", "Пересканировать"), this::requestRescan)
             .active = canRescan && rescanTicks == 0 && !indexing;
@@ -581,7 +602,7 @@ public final class TabletScreen extends Screen {
     }
 
     private boolean localKeyAllowed() {
-        return profileEditable() && canSaveKey && Minecraft.getInstance().getSingleplayerServer() != null;
+        return profileEditable() && canSaveKey && (personal != null || Minecraft.getInstance().getSingleplayerServer() != null);
     }
 
     private void saveKey() {
@@ -590,6 +611,20 @@ public final class TabletScreen extends Screen {
         keyInput.setValue("");
         if (value.isEmpty() || value.length() > 2048 || value.chars().anyMatch(c -> c < 33 || c > 126)) {
             toast(tr("Enter a valid API key.", "Введи действующий API-ключ."), true);
+            return;
+        }
+        if (personal != null) {
+            if (personalModels != null) {
+                personalModels.cancel(true);
+                personalModels = null;
+            }
+            cancelPersonalChat();
+            keyPending = true;
+            arrangeWidgets();
+            personal.putKey(value).whenComplete((data, failure) -> runPersonal(() -> {
+                if (failure == null) onPacket("settings", data);
+                else failPersonal(failure);
+            }));
             return;
         }
         try {
@@ -643,7 +678,216 @@ public final class TabletScreen extends Screen {
         json.addProperty("op", op);
         json.addProperty("session", session);
         body.accept(json);
-        sender.accept(json.toString());
+        if (personal == null) sender.accept(json.toString());
+        else sendPersonal(op, json);
+    }
+
+
+    private void startPersonal() {
+        canUse = false;
+        personal.loadSettings().whenComplete((data, failure) -> runPersonal(() -> {
+            if (failure != null) {
+                canUse = true; // Local lookup commands are still available.
+                toast(personalMessage(failure), true);
+                arrangeWidgets();
+                return;
+            }
+            applySettings(data);
+            arrangeWidgets();
+            askForHistory(0);
+        }));
+    }
+
+    private void runPersonal(Runnable work) {
+        Minecraft.getInstance().execute(() -> {
+            if (!released && Minecraft.getInstance().screen == this) work.run();
+        });
+    }
+
+    private void personalPacket(String op, JsonObject data) {
+        switch (op) {
+            case "personalContext" -> acceptPersonalContext(data);
+            case "index", "revoked" -> onPacket(op, data);
+            case "result" -> {
+                if (personalLookupTicks > 0) {
+                    personalLookupTicks = 0;
+                    onPacket(op, data);
+                }
+            }
+            case "error" -> {
+                if (personalContextTicks > 0 || personalLookupTicks > 0) {
+                    cancelPersonalChat();
+                    onPacket(op, data);
+                }
+            }
+            default -> { }
+        }
+    }
+
+    private void sendPersonal(String op, JsonObject data) {
+        switch (op) {
+            case "close", "index", "rescan" -> sender.accept(data.toString());
+            case "cancel" -> {
+                cancelPersonalChat();
+                onPacket("status", new JsonObject());
+            }
+            case "settings" -> {
+                if (keyPending) return;
+                if (generating && (bool(data, "clearKey", false)
+                        || !provider.equals(str(data, "provider", provider))
+                        || !model.equals(str(data, "model", model)))) {
+                    cancelPersonalChat();
+                    updateButtons();
+                }
+                if (personalModels != null && (bool(data, "clearKey", false)
+                        || !provider.equals(str(data, "provider", provider)))) {
+                    personalModels.cancel(true);
+                    personalModels = null;
+                    modelLoadTicks = 0;
+                }
+                personal.changeSettings(data).whenComplete((settings, failure) -> runPersonal(() -> {
+                    if (failure == null) onPacket("settings", settings);
+                    else failPersonal(failure);
+                }));
+            }
+            case "models" -> fetchPersonalModels();
+            case "history" -> personal.historyPage(num(data, "page", 0)).whenComplete((page, failure) ->
+                runPersonal(() -> {
+                    if (failure == null) onPacket("history", page);
+                    else toast(personalMessage(failure), true);
+                }));
+            case "test" -> {
+                if (generating) return;
+                generating = true;
+                updateButtons();
+                var pending = personal.test();
+                personalChat = pending;
+                pending.whenComplete((unused, fail) -> runPersonal(() -> {
+                    if (personalChat != pending) return;
+                    personalChat = null;
+                    generating = false;
+                    if (fail == null) toast(tr("Connection works.", "Соединение работает."), false);
+                    else toast(personalMessage(fail), true);
+                    updateButtons();
+                }));
+            }
+            case "chat" -> sendPersonalChat(data);
+            default -> { }
+        }
+    }
+
+    private void sendPersonalChat(JsonObject data) {
+        String text = str(data, "text", "");
+        boolean lookup = text.equals("/mods") || text.startsWith("/mods ") || text.startsWith("/recipe ");
+        var prepare = lookup ? personal.prepareLookup(text) : personal.prepareQuestion(text);
+        personalChat = prepare;
+        prepare.whenComplete((question, failure) -> runPersonal(() -> {
+            if (personalChat != prepare) return;
+            personalChat = null;
+            if (failure != null) { failPersonal(failure); return; }
+            data.addProperty("text", question);
+            if (lookup) {
+                personalLookupTicks = 200;
+                sender.accept(data.toString());
+                return;
+            }
+            personalQuestion = question;
+            personalRequestId = str(data, "requestId", "");
+            personalContextTicks = 200;
+            data.addProperty("op", "personalContext");
+            data.addProperty("shareContext", shareContext);
+            data.addProperty("shareInventory", shareContext && shareInventory);
+            sender.accept(data.toString());
+        }));
+    }
+
+    private void acceptPersonalContext(JsonObject data) {
+        if (personalContextTicks <= 0 || personalRequestId.isEmpty()
+                || !personalRequestId.equals(str(data, "requestId", ""))) return;
+        String question = personalQuestion;
+        personalRequestId = personalQuestion = "";
+        personalContextTicks = 0;
+        JsonArray cards = list(data, "recipes");
+        var call = personal.ask(question, limited(str(data, "context", ""), 12000));
+        personalChat = call;
+        call.whenComplete((answer, failure) -> runPersonal(() -> {
+            if (personalChat != call) return;
+            personalChat = null;
+            if (failure != null) { failPersonal(failure); return; }
+            JsonObject result = new JsonObject();
+            result.addProperty("text", answer);
+            result.add("recipes", cards);
+            onPacket("result", result);
+            personal.remember(question, answer, cards);
+        }));
+    }
+
+    private void cancelPersonalChat() {
+        var request = personalChat;
+        personalChat = null;
+        personalRequestId = personalQuestion = "";
+        personalContextTicks = personalLookupTicks = 0;
+        generating = false;
+        if (request != null) request.cancel(true);
+    }
+
+    private void fetchPersonalModels() {
+        if (personalModels != null) return;
+        String selectedProvider = provider;
+        var request = personal.models();
+        personalModels = request;
+        request.whenComplete((entries, failure) -> runPersonal(() -> {
+            if (personalModels != request) return;
+            personalModels = null;
+            JsonObject data = new JsonObject();
+            data.addProperty("provider", selectedProvider);
+            JsonArray rows = new JsonArray();
+            if (failure == null) for (AiClient.Model entry : entries) {
+                JsonObject row = new JsonObject();
+                row.addProperty("id", entry.id());
+                row.addProperty("label", entry.label());
+                rows.add(row);
+            }
+            data.add("models", rows);
+            data.addProperty("message", failure != null ? personalMessage(failure)
+                : rows.size() == 0 ? tr("No compatible models returned.", "Нет подходящих моделей.")
+                : tr("Select a model below.", "Выбери модель из списка."));
+            acceptModels(data);
+        }));
+    }
+
+    private void failPersonal(Throwable failure) {
+        JsonObject result = new JsonObject();
+        result.addProperty("message", personalMessage(failure));
+        onPacket("error", result);
+    }
+
+    private String personalMessage(Throwable failure) {
+        Throwable cause = failure;
+        while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+        String code = cause instanceof AiClient.Failure error ? error.code() : "";
+        return switch (code) {
+            case "MODEL_REQUIRED" -> tr("Select an AI model first.", "Сначала выбери модель ИИ.");
+            case "NO_KEY" -> tr("Save this provider's API key first.", "Сохрани API-ключ провайдера.");
+            case "AUTH" -> tr("API key or access denied.", "Провайдер отклонил ключ или доступ.");
+            case "RATE_LIMIT" -> tr("Provider rate limit or quota reached.", "Проверь квоту или повтори позже.");
+            case "NETWORK" -> tr("Could not reach the provider.", "Нет связи с провайдером.");
+            case "TIMEOUT" -> tr("The provider timed out.", "Провайдер не ответил вовремя.");
+            case "MODEL_OR_ENDPOINT" -> tr("This model or operation is unavailable.", "Модель или операция недоступна.");
+            case "LOCAL_STORAGE" -> tr("Could not open this computer's profile.", "Не удалось открыть локальный профиль.");
+            case "BAD_CONFIGURATION" -> tr("Check the model ID and settings.", "Проверь ID модели и настройки.");
+            case "CONTEXT_LIMIT" -> tr("The question and context are too long.", "Вопрос и контекст слишком длинные.");
+            default -> tr("The provider request failed.", "Запрос к провайдеру не выполнен.");
+        };
+    }
+
+    private void closePersonal() {
+        if (personal == null) return;
+        cancelPersonalChat();
+        var request = personalModels;
+        personalModels = null;
+        if (request != null) request.cancel(true);
+        personal.close();
     }
 
     private void append(Entry message) {
@@ -845,6 +1089,8 @@ public final class TabletScreen extends Screen {
         if (borrowed) description = tr("This LAN tablet uses the host's key. The key is not shared with guests.",
             "Планшет использует ключ хоста мира. Сам ключ гостям не передаётся.");
         else if (!owner) description = tr("Only the tablet owner can edit the key.", "Ключ меняет только владелец профиля.");
+        else if (personal != null) description = tr("Keys and history stay here. Your question goes to the host for recipe search.",
+            "Ключ и история хранятся у тебя. Вопрос отправляется хосту для поиска рецептов.");
         else if (localKeyAllowed()) description = tr("Paste your provider's API key. It stays on this computer.",
             "Вставь API-ключ провайдера. Ключ остаётся на этом компьютере.");
         else description = tr("On dedicated servers, the administrator manages keys. No key is sent from this screen.",
@@ -915,6 +1161,13 @@ public final class TabletScreen extends Screen {
 
     @Override public void tick() {
         super.tick();
+        if (!released && personal != null
+                && ((personalContextTicks > 0 && --personalContextTicks == 0)
+                    || (personalLookupTicks > 0 && --personalLookupTicks == 0))) {
+            cancelPersonalChat();
+            toast(tr("The world host did not return context.", "Хост мира не вернул контекст."), true);
+            updateButtons();
+        }
         if (!released && canUse) itemHints.tick();
         if (modelLoadTicks > 0 && --modelLoadTicks == 0 && !released) {
             modelStatus = tr("Model list not received. Try refreshing or enter an ID.", "Список не получен. Обнови его или введи ID.");
@@ -959,6 +1212,7 @@ public final class TabletScreen extends Screen {
     @Override public void removed() {
         if (keyInput != null) keyInput.setValue("");
         if (!released) send("close", o -> {});
+        closePersonal();
         released = true;
         super.removed();
     }

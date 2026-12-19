@@ -323,6 +323,14 @@ public final class AiClient implements AutoCloseable {
                 payload.add("messages", chatMessages(system, messages, instructionRole));
                 payload.addProperty("stream", false);
                 payload.addProperty(officialOpenAi ? "max_completion_tokens" : "max_tokens", max);
+                if (t.provider().equals("qwen") && (model.startsWith("qwen3") || model.startsWith("qwen4"))
+                        && !model.endsWith("-thinking") && !model.contains("-2.4t-a95b"))
+                    payload.addProperty("enable_thinking", false);
+                if (t.provider().equals("deepseek") && !model.equals("deepseek-reasoner")) {
+                    JsonObject thinking = new JsonObject();
+                    thinking.addProperty("type", "disabled");
+                    payload.add("thinking", thinking);
+                }
                 if (!reasoning) payload.addProperty("temperature", test ? 0 : cfg.temperature());
             }
         }

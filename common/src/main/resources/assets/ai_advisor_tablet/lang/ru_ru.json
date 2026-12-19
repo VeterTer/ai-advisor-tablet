@@ -1,5 +1,8 @@
 {
   "item.ai_advisor_tablet.tablet": "Планшет ИИ-советника",
   "itemGroup.ai_advisor_tablet": "Планшет ИИ-советника",
-  "advancements.ai_advisor_tablet.tablet.title": "Соберите планшет ИИ-советника"
+  "advancements.ai_advisor_tablet.tablet.title": "Соберите планшет ИИ-советника",
+  "ai_advisor_tablet.lan.on": "Личный ИИ по LAN включён. Гости могут открыть свои планшеты.",
+  "ai_advisor_tablet.lan.off": "Личный ИИ по LAN выключен. Планшет хоста работает как раньше.",
+  "ai_advisor_tablet.lan.unavailable": "Планшет ИИ-советника недоступен в этом мире."
 }

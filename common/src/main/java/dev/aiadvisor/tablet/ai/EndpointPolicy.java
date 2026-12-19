@@ -11,11 +11,15 @@ final class EndpointPolicy {
     private static final String OPENAI = "https://api.openai.com";
     private static final String GEMINI = "https://generativelanguage.googleapis.com";
     private static final String CLAUDE = "https://api.anthropic.com";
+    private static final String QWEN = "https://dashscope-intl.aliyuncs.com";
+    private static final String DEEPSEEK = "https://api.deepseek.com";
+    private static final String DASHSCOPE_BASE = "/compatible-mode/v1";
     private static final Map<String, String> OFFICIAL = Map.of(
-            "openai", OPENAI, "gemini", GEMINI, "claude", CLAUDE);
+            "openai", OPENAI, "gemini", GEMINI, "claude", CLAUDE, "qwen", QWEN, "deepseek", DEEPSEEK);
     private static final Map<String, String> DEFAULTS = Map.of(
             "openai", OPENAI + "/v1", "gemini", GEMINI + "/v1beta", "claude", CLAUDE + "/v1",
-            "ollama", "http://127.0.0.1:11434", "lmstudio", "http://127.0.0.1:1234/v1");
+            "ollama", "http://127.0.0.1:11434", "lmstudio", "http://127.0.0.1:1234/v1",
+            "qwen", QWEN + DASHSCOPE_BASE, "deepseek", DEEPSEEK);
     private static final Pattern PATH = Pattern.compile("(?:/[A-Za-z0-9_~.:-]+)*/?");
     private static final Pattern GEMINI_MODEL = Pattern.compile("[A-Za-z0-9._-]{1,128}");
     private static final Pattern MODEL = Pattern.compile("[A-Za-z0-9_./:-]{1,128}");
@@ -68,9 +72,14 @@ final class EndpointPolicy {
         String path = parts.path;
         String catalogPath;
         switch (provider) {
-            case "openai", "lmstudio" -> {
+            case "openai", "lmstudio", "qwen", "deepseek" -> {
                 path = stripExactSuffix(path, "/models");
-                path = route(path, "/v1", "/chat/completions");
+                String defaultPath = switch (provider) {
+                    case "qwen" -> DASHSCOPE_BASE;
+                    case "deepseek" -> "";
+                    default -> "/v1";
+                };
+                path = route(path, defaultPath, "/chat/completions");
                 catalogPath = path.substring(0, path.length() - "/chat/completions".length()) + "/models";
             }
             case "claude" -> {
@@ -106,6 +115,8 @@ final class EndpointPolicy {
             boolean canonical = switch (provider) {
                 case "openai" -> path.equals("/v1/chat/completions");
                 case "claude" -> path.equals("/v1/messages");
+                case "qwen" -> path.equals(DASHSCOPE_BASE + "/chat/completions");
+                case "deepseek" -> path.equals("/chat/completions");
                 case "gemini" -> path.equals("/v1beta/models/" + model + ":generateContent")
                         || path.equals("/v1/models/" + model + ":generateContent");
                 default -> false;
@@ -114,7 +125,7 @@ final class EndpointPolicy {
         }
         return new Resolved(provider, model, URI.create(parts.origin() + path),
                 URI.create(parts.origin() + catalogPath), parts.origin(),
-                officialEndpoint || !isLocal && (provider.equals("gemini") || provider.equals("claude")));
+                officialEndpoint || !isLocal && Set.of("gemini", "claude", "qwen", "deepseek").contains(provider));
     }
 
     static String normalizeModel(String provider, String model) {

@@ -15,7 +15,7 @@ final class ModernNetwork {
     private ModernNetwork() {}
 
     static void register(RegisterPayloadHandlersEvent event) {
-        var registrar = event.registrar("2");
+        var registrar = event.registrar("3");
         registrar.playToServer(Request.TYPE, Request.CODEC, (message, context) -> {
             if (context.player() instanceof ServerPlayer player) {
                 ModernServer.receive(player, message.json());

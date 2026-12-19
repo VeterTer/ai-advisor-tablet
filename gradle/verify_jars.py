@@ -31,13 +31,14 @@ for module, artifact, metadata, entrypoint, java_major, recipe_folder in TARGETS
             "pack.mcmeta",
             PACKAGE + entrypoint,
             PACKAGE + "AdvisorRuntime.class",
+            PACKAGE + "PersonalLanAi.class",
             PACKAGE + "client/TabletScreen.class",
             PACKAGE + "client/ClientItemHints.class",
             f"assets/{MOD}/models/item/tablet.json",
             f"data/{MOD}/{recipe_folder}/tablet.json",
         }
         assert required <= names, f"{output.name}: absent files: {required - names}"
-        for path in (PACKAGE + entrypoint, PACKAGE + "AdvisorRuntime.class"):
+        for path in (PACKAGE + entrypoint, PACKAGE + "AdvisorRuntime.class", PACKAGE + "PersonalLanAi.class"):
             header = jar.read(path)[:8]
             magic, _, major = struct.unpack(">IHH", header)
             assert magic == 0xCAFEBABE and major == java_major, (output.name, path, major)

@@ -16,7 +16,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public final class AdvisorRuntime implements AutoCloseable {
     public record Recipe(String id,String type,String outputId,String outputName,List<String> ingredients) {}
     private record Book(long revision,List<Recipe> recipes,List<String> mods) {}
-    private record Session(UUID holder,UUID owner,UUID tablet,UUID id,boolean local,boolean borrowed,boolean authenticated,long expires) {}
+    private record Session(UUID holder,UUID owner,UUID tablet,UUID id,boolean local,boolean borrowed,boolean authenticated,boolean personal,long expires) {}
     private record Pref(boolean context,boolean inventory) {}
     private record StoredLine(String role,String text,List<Recipe> recipes) {}
     private record Pending(UUID id,Session session,CompletableFuture<String> future) {}
@@ -29,7 +29,7 @@ public final class AdvisorRuntime implements AutoCloseable {
     }
     private static final Logger LOG=Logger.getLogger("AI Advisor Tablet");
     private static final Gson JSON=new Gson();
-    private static final Set<String> PROVIDERS=Set.of("openai","gemini","claude","ollama","lmstudio");
+    private static final Set<String> PROVIDERS=Set.of("openai","gemini","claude","ollama","lmstudio","qwen","deepseek");
     private static final int INBOUND=20_000, OUTBOUND=27_000, PAGE=5, STORED_LINES=40;
     private static final long SESSION_MS=30*60_000L;
     private static final ConcurrentHashMap<UUID,Staged> LOCAL_KEYS=new ConcurrentHashMap<>();
@@ -58,7 +58,7 @@ public final class AdvisorRuntime implements AutoCloseable {
     private final Map<String,String> endpoints;
     private volatile Book book=new Book(0,List.of(),List.of());
     private long revision=0;
-    private boolean dirty=false, closed=false, capturing=false;
+    private boolean dirty=false, closed=false, capturing=false, personalLanEnabled=false;
 
     public AdvisorRuntime(Path worldDir) {
         this(worldDir, providerOverrides());
@@ -154,6 +154,13 @@ public final class AdvisorRuntime implements AutoCloseable {
     }
     public synchronized boolean sharesContext(UUID holder) {return prefs.getOrDefault(holder,new Pref(false,false)).context;}
     public synchronized boolean sharesInventory(UUID holder) {return prefs.getOrDefault(holder,new Pref(false,false)).inventory;}
+    /** The LAN host enables this only for the current integrated-server session. */
+    public synchronized boolean personalLanEnabled() {return !closed && personalLanEnabled;}
+    public synchronized void setPersonalLanEnabled(boolean enabled) {
+        if(closed || personalLanEnabled==enabled)return;
+        personalLanEnabled=enabled;
+        if(!enabled)sessions.values().stream().filter(Session::personal).map(Session::holder).toList().forEach(this::disconnect);
+    }
     public synchronized void disconnect(UUID holder) {
         Session s=sessions.remove(holder);
         localLookups.remove(holder);
@@ -256,6 +263,8 @@ public final class AdvisorRuntime implements AutoCloseable {
             case "openai" -> "https://api.openai.com";
             case "gemini" -> "https://generativelanguage.googleapis.com";
             case "claude" -> "https://api.anthropic.com";
+            case "qwen" -> "https://dashscope-intl.aliyuncs.com";
+            case "deepseek" -> "https://api.deepseek.com";
             case "ollama" -> "http://127.0.0.1:11434";
             case "lmstudio" -> "http://127.0.0.1:1234";
             default -> "";
@@ -299,7 +308,9 @@ public final class AdvisorRuntime implements AutoCloseable {
         JsonObject o=packet(op,s);boolean owner=s.holder.equals(s.owner);
         o.addProperty("owner",owner);o.addProperty("canEdit",owner&&(s.local||s.authenticated));
         o.addProperty("canUse",owner||p.guestAllowed);o.addProperty("borrowed",s.borrowed);
-        o.addProperty("canSaveKey",owner&&s.local);o.addProperty("hasKey",!key(s,p).isEmpty());
+        o.addProperty("personalLan",s.personal);
+        o.addProperty("canSaveKey",owner&&(s.local||s.personal));
+        o.addProperty("hasKey",!s.personal&&!key(s,p).isEmpty());
         o.addProperty("guestAllowed",p.guestAllowed);
         Pref pref=prefs.getOrDefault(s.holder,new Pref(false,false));
         o.addProperty("shareContext",pref.context);o.addProperty("shareInventory",pref.inventory);
@@ -352,7 +363,10 @@ public final class AdvisorRuntime implements AutoCloseable {
             disconnect(holder);
             boolean local=holder.equals(owner)&&bool(request,"local",false);
             boolean borrowed=!holder.equals(owner)&&bool(request,"borrowed",false);
-            Session newSession=new Session(holder,owner,tablet,UUID.randomUUID(),local,borrowed,bool(request,"provision",false),System.currentTimeMillis()+SESSION_MS);
+            boolean authenticated=bool(request,"provision",false);
+            boolean personal=personalLanEnabled&&!local&&!borrowed&&!authenticated&&holder.equals(owner)
+                    &&bool(request,"lanPersonalEligible",false);
+            Session newSession=new Session(holder,owner,tablet,UUID.randomUUID(),local,borrowed,authenticated,personal,System.currentTimeMillis()+SESSION_MS);
             Profile p=profiles.computeIfAbsent(owner,k->new Profile());
             if(!holder.equals(owner)&&!p.guestAllowed){error(reply,null,"GUEST_DENIED","Владелец не разрешил гостевой доступ.");return;}
             sessions.put(holder,newSession);
@@ -364,7 +378,11 @@ public final class AdvisorRuntime implements AutoCloseable {
         }
         Profile p=profiles.computeIfAbsent(owner,k->new Profile());
         if(!holder.equals(owner)&&!p.guestAllowed){disconnect(holder);error(reply,s,"GUEST_DENIED","Гостевой доступ отозван.");return;}
+        if(s.personal && (op.equals("settings")||op.equals("history")||op.equals("models")||op.equals("test"))) {
+            error(reply,s,"LOCAL_PROFILE","Эти настройки доступны только на компьютере игрока.");return;
+        }
         switch(op) {
+            case "personalContext" -> personalContext(reply,s,request,playerContext);
             case "close" -> disconnect(holder);
             case "cancel" -> {cancel(s);status(reply,s,"idle","");}
             case "index","rescan" -> index(reply,s);
@@ -447,9 +465,15 @@ public final class AdvisorRuntime implements AutoCloseable {
                         case "AUTH","NO_KEY" -> "Провайдер отклонил ключ. Проверь, откуда он скопирован.";
                         case "RATE_LIMIT" -> "Провайдер ограничил запросы. Попробуй позже.";
                         case "TIMEOUT" -> "Провайдер не вернул список вовремя.";
+                        case "NETWORK" -> "Нет соединения с API провайдера.";
+                        case "UPSTREAM" -> "API провайдера временно недоступен.";
+                        case "INVALID_RESPONSE" -> "API вернул неподдерживаемый список моделей.";
+                        case "RESPONSE_TOO_LARGE" -> "Список моделей превышает допустимый размер.";
+                        case "BUSY" -> "Очередь запросов занята. Попробуй позже.";
                         default -> "Не удалось загрузить модели. Проверь соединение и ключ.";
                     });
                     result.addProperty("error",true);
+                    result.addProperty("code",code);
                     result.add("models",new JsonArray());
                 }else{
                     JsonArray entries=new JsonArray();
@@ -465,6 +489,43 @@ public final class AdvisorRuntime implements AutoCloseable {
             }
         });
     }
+    private void personalContext(Consumer<String> reply,Session s,JsonObject q,String playerContext) {
+        if(!personalLanEnabled||!s.personal||!s.holder.equals(s.owner)){
+            error(reply,s,"FORBIDDEN","Личный ИИ по LAN не включён для этого планшета.");return;
+        }
+        String user=text(q,"text","",8192).strip();
+        String requestId=text(q,"requestId","",37);
+        if(user.isEmpty()||user.getBytes(UTF_8).length>4096||!requestId.matches("[0-9a-fA-F-]{36}")){
+            error(reply,s,"BAD_TEXT","Некорректный запрос контекста планшета.");return;
+        }
+        long now=System.currentTimeMillis();
+        if(now-localLookups.getOrDefault(s.holder,0L)<750){
+            error(reply,s,"SLOW_DOWN","Подожди перед следующим поиском.");return;
+        }
+        localLookups.put(s.holder,now);
+        Set<String> ids=itemHints(q);
+        Book snapshot=book;
+        String optional=bool(q,"shareContext",false)?safe(playerContext,1400):"";
+        try {indexer.execute(()->{
+            List<Recipe> found=search(snapshot,user,ids);
+            String data=context(snapshot,found,optional,user);
+            synchronized(this) {
+                if(!personalLanEnabled||!valid(s))return;
+                JsonObject result=packet("personalContext",s);
+                result.addProperty("requestId",requestId);
+                result.addProperty("context",safe(data,12000));
+                result.add("recipes",JSON.toJsonTree(found));
+                while(JSON.toJson(result).getBytes(UTF_8).length>OUTBOUND) {
+                    String current=result.get("context").getAsString();
+                    if(current.length()>1000)result.addProperty("context",safe(current,current.length()*3/4));
+                    else if(!result.getAsJsonArray("recipes").isEmpty())result.getAsJsonArray("recipes").remove(result.getAsJsonArray("recipes").size()-1);
+                    else break;
+                }
+                send(reply,result);
+            }
+        });}catch(RejectedExecutionException full){error(reply,s,"BUSY","Очередь поиска занята.");}
+    }
+
     private void start(Consumer<String> reply,Session s,Profile p,JsonObject q,String op,String playerContext) {
         boolean test=op.equals("test");
         if(test&&!s.holder.equals(s.owner)){error(reply,s,"FORBIDDEN","Соединение проверяет владелец.");return;}
@@ -475,7 +536,8 @@ public final class AdvisorRuntime implements AutoCloseable {
             if(now-last<400){error(reply,s,"SLOW_DOWN","Подожди перед следующим поиском.");return;}
             localLookups.put(s.holder,now);localQuery(reply,s,user,itemHints(q));return;
         }
-        if(!useLocal(s)&&!s.authenticated){error(reply,s,"AUTH_REQUIRED","В LAN используй планшет хоста с включённым гостевым доступом.");return;}
+        if(s.personal){error(reply,s,"LOCAL_PROFILE","Запрос к ИИ выполняется на компьютере игрока.");return;}
+        if(!useLocal(s)&&!s.authenticated){error(reply,s,"AUTH_REQUIRED","Попроси хоста включить /aiadvisor lan personal on и заново открой свой планшет.");return;}
         if(p.model.isBlank()){error(reply,s,"CONFIG","Укажи модель в настройках.");return;}
         if(!permitted(p.provider,endpoint(p.provider),useLocal(s))){error(reply,s,"BLOCKED_ENDPOINT","Адрес не разрешён.");return;}
         if(pending.containsKey(s.owner)){error(reply,s,"BUSY","У профиля уже есть активный запрос.");return;}

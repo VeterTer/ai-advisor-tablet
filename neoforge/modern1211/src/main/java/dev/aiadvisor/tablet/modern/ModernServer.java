@@ -8,7 +8,10 @@ import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import dev.aiadvisor.tablet.AdvisorRuntime;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -27,6 +30,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
 import net.neoforged.neoforge.event.OnDatapackSyncEvent;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerContainerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
@@ -49,7 +53,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 final class ModernServer {
     private static final Set<String> CLIENT_OPS =
-            Set.of("chat", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
+            Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
 
     private static final int REQUEST_BYTES = 12 * 1024;
     private static final int REQUEST_DEPTH = 16;
@@ -63,6 +67,7 @@ final class ModernServer {
 
     static void register(IEventBus bus) {
         bus.addListener(ModernServer::prepare);
+        bus.addListener(ModernServer::registerCommands);
         bus.addListener(ModernServer::start);
         bus.addListener(ModernServer::stop);
         bus.addListener(ModernServer::craft);
@@ -78,6 +83,38 @@ final class ModernServer {
 
     static void creativeTab(BuildCreativeModeTabContentsEvent event) {
         if (event.getTabKey().equals(TOOLS)) event.accept(ModernTablet.TABLET.get());
+    }
+
+    private static void registerCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("aiadvisor")
+                .requires(source -> source.source instanceof ServerPlayer player && source.getEntity() == player && localHost(player))
+                .then(Commands.literal("lan").then(Commands.literal("personal")
+                        .then(Commands.literal("on").executes(context -> personalLanCommand(context.getSource(), true)))
+                        .then(Commands.literal("off").executes(context -> personalLanCommand(context.getSource(), false)))
+                        .then(Commands.literal("status").executes(context -> personalLanCommand(context.getSource(), null))))));
+    }
+
+    private static int personalLanCommand(CommandSourceStack source, Boolean enabled) {
+        // /execute can replace the selected entity but not the command origin.
+        if (!(source.source instanceof ServerPlayer player) || source.getEntity() != player || !localHost(player)) return 0;
+        State state = state(source.getServer());
+        if (state == null) {
+            source.sendFailure(Component.translatable("ai_advisor_tablet.lan.unavailable"));
+            return 0;
+        }
+        if (enabled != null && state.runtime.personalLanEnabled() != enabled) {
+            state.runtime.setPersonalLanEnabled(enabled);
+            for (ServerPlayer guest : state.server.getPlayerList().getPlayers()) {
+                Held held = state.held.get(guest.getUUID());
+                if (held != null && personalLanEligible(guest, held.id.owner)) {
+                    closeHeld(state, guest, "Режим личного ИИ по LAN изменился. Открой планшет заново.");
+                }
+            }
+        }
+        boolean active = state.runtime.personalLanEnabled();
+        source.sendSuccess(() -> Component.translatable(active ? "ai_advisor_tablet.lan.on"
+                : "ai_advisor_tablet.lan.off"), false);
+        return 1;
     }
 
     private static void prepare(ServerAboutToStartEvent event) {
@@ -203,6 +240,7 @@ final class ModernServer {
         msg.addProperty("provision", state.server.isDedicatedServer() && state.server.usesAuthentication());
         UUID host=hostIdentity(state.server);
         msg.addProperty("borrowed",host!=null&&host.equals(id.owner)&&state.server.isPublished()&&!host.equals(player.getUUID()));
+        msg.addProperty("lanPersonalEligible", personalLanEligible(player, id.owner));
         forward(state, player, held, msg);
     }
 
@@ -218,6 +256,14 @@ final class ModernServer {
     private static boolean blockedHostClaim(ServerPlayer player) {
         UUID host=hostIdentity(player.getServer());
         return host!=null&&host.equals(player.getUUID())&&!localHost(player);
+    }
+
+    private static boolean personalLanEligible(ServerPlayer player, UUID owner) {
+        MinecraftServer server = player.getServer();
+        UUID host = hostIdentity(server);
+        return host != null && server.isPublished() && owner.equals(player.getUUID())
+                && !host.equals(player.getUUID()) && player.connection != null
+                && !(player.connection.getRemoteAddress() instanceof io.netty.channel.local.LocalAddress);
     }
 
     static void receive(ServerPlayer player, String json) {
@@ -236,6 +282,7 @@ final class ModernServer {
         msg.remove("local");
         msg.remove("provision");
         msg.remove("borrowed");
+        msg.remove("lanPersonalEligible");
         msg.remove("apiKey");
         msg.remove("key");
         msg.remove("secret");
@@ -315,8 +362,16 @@ final class ModernServer {
 
     private static void forward(State state, ServerPlayer player, Held held, JsonObject request) {
         UUID holder = player.getUUID();
-        String context = "chat".equals(request.get("op").getAsString()) ?
-                playerContext(state, player) : "";
+        String requestOp = request.get("op").getAsString();
+        String context = switch (requestOp) {
+            case "chat" -> playerContext(player,state.runtime.sharesContext(holder),state.runtime.sharesInventory(holder));
+            case "personalContext" -> {
+                if (!state.runtime.personalLanEnabled() || !personalLanEligible(player,held.id.owner)) yield "";
+                boolean share = optedIn(request,"shareContext");
+                yield playerContext(player,share,share && optedIn(request,"shareInventory"));
+            }
+            default -> "";
+        };
         state.runtime.handle(holder, held.id.owner, held.id.tablet, request.toString(), context, response ->
                 state.server.execute(() -> {
                     if (state != current || state.server.getPlayerList().getPlayer(holder) != player
@@ -365,14 +420,26 @@ final class ModernServer {
         catch (RuntimeException ignored) { return ""; }
     }
 
+    private static boolean optedIn(JsonObject request, String name) {
+        JsonElement value = request.get(name);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
+    }
+
     private static boolean closeHeld(State state, ServerPlayer player, boolean tellClient) {
+        return closeHeld(state, player, tellClient ? "Планшет больше не находится в нужной руке." : null);
+    }
+
+    private static boolean closeHeld(State state, ServerPlayer player, String notice) {
         Held held = state.held.remove(player.getUUID());
         if (held != null) {
             state.runtime.disconnect(player.getUUID());
             if (held.accepted) ModernNetwork.sendPose(player, 0);
-            if (tellClient) {
-                ModernNetwork.send(player,
-                        "{\"op\":\"revoked\",\"message\":\"Планшет больше не находится в нужной руке.\"}");
+            if (notice != null) {
+                JsonObject revoked = new JsonObject();
+                revoked.addProperty("op", "revoked");
+                if (!held.session.isEmpty()) revoked.addProperty("session", held.session);
+                revoked.addProperty("message", notice);
+                ModernNetwork.send(player, revoked.toString());
             }
         }
         return held != null;
@@ -501,15 +568,15 @@ final class ModernServer {
         if (state != null) state.beginIndex();
     }
 
-    private static String playerContext(State state, ServerPlayer player) {
+    private static String playerContext(ServerPlayer player, boolean share, boolean shareInventory) {
         var out = new StringBuilder();
-        if (state.runtime.sharesContext(player.getUUID())) {
+        if (share) {
             out.append("Dimension: ").append(player.level().dimension().location())
                     .append("\nBiome: ").append(player.level().getBiome(player.blockPosition()).unwrapKey()
                             .map(key -> key.location().toString()).orElse("unknown"))
                     .append("\nMain hand: ").append(BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()));
         }
-        if (state.runtime.sharesInventory(player.getUUID())) {
+        if (share && shareInventory) {
             var counts = new java.util.TreeMap<String, Integer>();
             var inventory = player.getInventory();
             for (int i = 0; i < inventory.getContainerSize(); i++) {

@@ -1,5 +1,8 @@
 {
   "item.ai_advisor_tablet.tablet": "AI Advisor Tablet",
   "itemGroup.ai_advisor_tablet": "AI Advisor Tablet",
-  "advancements.ai_advisor_tablet.tablet.title": "Build an AI Advisor Tablet"
+  "advancements.ai_advisor_tablet.tablet.title": "Build an AI Advisor Tablet",
+  "ai_advisor_tablet.lan.on": "Personal LAN AI is enabled. Guests can now open their own tablets.",
+  "ai_advisor_tablet.lan.off": "Personal LAN AI is disabled. The host's own tablet is unchanged.",
+  "ai_advisor_tablet.lan.unavailable": "AI Advisor Tablet is unavailable in this world."
 }

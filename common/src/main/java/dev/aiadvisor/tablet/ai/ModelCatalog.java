@@ -64,12 +64,16 @@ final class ModelCatalog {
             if (provider.equals("gemini") && (!supportsGeneration(row)
                     || lower.contains("-image") || lower.contains("-audio") || lower.contains("-tts")
                     || lower.contains("-live") || lower.contains("deep-research"))) continue;
-            if (provider.equals("openai") || provider.equals("lmstudio") || provider.equals("ollama")) {
+            if (provider.equals("qwen") && (!lower.startsWith("qwen") || lower.startsWith("qwen-mt")
+                    || lower.contains("-omni") || lower.endsWith("-thinking"))) continue;
+            if (provider.equals("deepseek") && (!allowsText(row, "input_modalities") || !allowsText(row, "output_modalities"))) continue;
+            if (List.of("openai", "lmstudio", "ollama", "qwen", "deepseek").contains(provider)) {
                 if (NON_CHAT.matcher(lower).find() || lower.startsWith("gpt-3.5-turbo-instruct")) continue;
             }
             String label = cleanLabel(switch (provider) {
                 case "gemini" -> text(row, "displayName");
                 case "claude" -> text(row, "display_name");
+                case "deepseek" -> text(row, "name");
                 default -> "";
             });
             entries.add(new AiClient.Model(id, label.isEmpty() ? id : label));
@@ -81,6 +85,16 @@ final class ModelCatalog {
         };
         if (next.length() > 2048) throw new AiClient.Failure("INVALID_RESPONSE");
         return new Page(entries, next);
+    }
+
+    private static boolean allowsText(JsonObject row, String field) {
+        JsonElement value = row.get(field);
+        if (value == null || value.isJsonNull()) return true;
+        if (!value.isJsonArray()) return false;
+        for (JsonElement modality : value.getAsJsonArray())
+            if (modality.isJsonPrimitive() && modality.getAsJsonPrimitive().isString()
+                    && modality.getAsString().equals("text")) return true;
+        return false;
     }
 
     private static boolean supportsGeneration(JsonObject row) {

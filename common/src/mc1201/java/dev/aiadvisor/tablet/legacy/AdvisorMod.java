@@ -11,8 +11,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
@@ -33,6 +36,7 @@ import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.OnDatapackSyncEvent;
+import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.BuildCreativeModeTabContentsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
@@ -97,6 +101,42 @@ public final class AdvisorMod {
     static boolean borrowedHostTablet(ServerPlayer player,UUID owner) {
         UUID host=hostIdentity(player.server);
         return host!=null&&host.equals(owner)&&player.server.isPublished()&&!host.equals(player.getUUID());
+    }
+
+    /** Only a remote player holding their own tablet in a published integrated world qualifies. */
+    static boolean personalLanEligible(ServerPlayer player, UUID owner) {
+        UUID host = hostIdentity(player.server);
+        return host != null && player.server.isPublished() && owner.equals(player.getUUID())
+                && !host.equals(player.getUUID()) && player.connection != null
+                && !(player.connection.getRemoteAddress() instanceof io.netty.channel.local.LocalAddress);
+    }
+
+    @SubscribeEvent
+    public void registerCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("aiadvisor")
+                .requires(source -> source.source instanceof ServerPlayer player && source.getEntity() == player && localHost(player))
+                .then(Commands.literal("lan").then(Commands.literal("personal")
+                        .then(Commands.literal("on").executes(context -> personalLanCommand(context.getSource(), true)))
+                        .then(Commands.literal("off").executes(context -> personalLanCommand(context.getSource(), false)))
+                        .then(Commands.literal("status").executes(context -> personalLanCommand(context.getSource(), null))))));
+    }
+
+    private static int personalLanCommand(CommandSourceStack source, Boolean enabled) {
+        // /execute can replace the selected entity but not the command origin.
+        if (!(source.source instanceof ServerPlayer player) || source.getEntity() != player || !localHost(player)) return 0;
+        ServerState state = state(source.getServer());
+        if (state == null) {
+            source.sendFailure(Component.translatable("ai_advisor_tablet.lan.unavailable"));
+            return 0;
+        }
+        if (enabled != null && state.runtime.personalLanEnabled() != enabled) {
+            state.runtime.setPersonalLanEnabled(enabled);
+            LegacyNetwork.reopenPersonalLanSessions(player.server, state);
+        }
+        boolean active = state.runtime.personalLanEnabled();
+        source.sendSuccess(() -> Component.translatable(active ? "ai_advisor_tablet.lan.on"
+                : "ai_advisor_tablet.lan.off"), false);
+        return 1;
     }
 
     @SubscribeEvent
@@ -351,7 +391,12 @@ public final class AdvisorMod {
         }
 
         String context(ServerPlayer player, InteractionHand hand) {
-            if (!runtime.sharesContext(player.getUUID())) return "";
+            return context(player, hand, runtime.sharesContext(player.getUUID()),
+                    runtime.sharesInventory(player.getUUID()));
+        }
+
+        String context(ServerPlayer player, InteractionHand hand, boolean share, boolean inventory) {
+            if (!share) return "";
             String biome = player.serverLevel().getBiome(player.blockPosition()).unwrapKey()
                     .map(key -> key.location().toString()).orElse("unknown");
             StringBuilder text = new StringBuilder("Dimension: ").append(player.serverLevel().dimension().location())
@@ -359,7 +404,7 @@ public final class AdvisorMod {
                     .append("; tablet hand: ").append(hand.name())
                     .append("; main hand: ").append(BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()))
                     .append("; off hand: ").append(BuiltInRegistries.ITEM.getKey(player.getOffhandItem().getItem()));
-            if (runtime.sharesInventory(player.getUUID())) {
+            if (inventory) {
                 text.append("; inventory (item IDs and counts only): ");
                 for (int index=0; index<player.getInventory().getContainerSize(); index++) {
                     ItemStack stack = player.getInventory().getItem(index);

@@ -14,10 +14,16 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 final class AdvisorVault {
     private static final SecureRandom RNG=new SecureRandom();
     private final Path root;
+    private final boolean externalMasterAllowed;
     AdvisorVault(Path world) {
         String configured=System.getenv("AI_ADVISOR_VAULT");
         Path base=configured==null||configured.isBlank()?Path.of(System.getProperty("user.home"),".ai-advisor-tablet","vault"):Path.of(configured);
         root=base.toAbsolutePath().normalize().resolve(digest(world.toString()));
+        externalMasterAllowed=true;
+    }
+    AdvisorVault(Path scope,Path localBase) {
+        root=localBase.toAbsolutePath().normalize().resolve(digest(scope.toString()));
+        externalMasterAllowed=false;
     }
     private static String digest(String key) {
         try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(key.getBytes(UTF_8)));}
@@ -32,7 +38,7 @@ final class AdvisorVault {
         if(posix(root))Files.setPosixFilePermissions(root,PosixFilePermissions.fromString("rwx------"));
     }
     private byte[] master() throws IOException {
-        String external=System.getenv("AI_ADVISOR_VAULT_MASTER");
+        String external=externalMasterAllowed?System.getenv("AI_ADVISOR_VAULT_MASTER"):null;
         if(external!=null&&!external.isBlank()) {
             try{
                 byte[] key=Base64.getDecoder().decode(external);

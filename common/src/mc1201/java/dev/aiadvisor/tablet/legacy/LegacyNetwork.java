@@ -19,10 +19,10 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class LegacyNetwork {
-    private static final String VERSION = "2";
+    private static final String VERSION = "3";
     private static final int C2S_LIMIT = 12_288;
     private static final int S2C_LIMIT = 30_000;
-    private static final Set<String> OPS = Set.of("chat", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
+    private static final Set<String> OPS = Set.of("chat", "personalContext", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(AdvisorMod.MOD_ID,"tablet"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -177,13 +177,23 @@ final class LegacyNetwork {
         request.addProperty("local",held.local && AdvisorMod.localHost(player));
         request.remove("provision");
         request.remove("borrowed");
+        request.remove("lanPersonalEligible");
         if ("open".equals(request.get("op").getAsString())) {
             request.addProperty("provision", server.isDedicatedServer() && server.usesAuthentication());
             request.addProperty("borrowed", AdvisorMod.borrowedHostTablet(player,held.binding.owner()));
+            request.addProperty("lanPersonalEligible", AdvisorMod.personalLanEligible(player,held.binding.owner()));
         }
         try {
-            state.runtime.handle(holder,held.binding.owner(),held.binding.tablet(),request.toString(),
-                    "chat".equals(request.get("op").getAsString()) ? state.context(player,held.hand) : "",
+            String op = request.get("op").getAsString();
+            String context = "";
+            if ("chat".equals(op)) {
+                context = state.context(player,held.hand);
+            } else if ("personalContext".equals(op) && state.runtime.personalLanEnabled()
+                    && AdvisorMod.personalLanEligible(player,held.binding.owner())) {
+                boolean share = optedIn(request,"shareContext");
+                context = state.context(player,held.hand,share,share && optedIn(request,"shareInventory"));
+            }
+            state.runtime.handle(holder,held.binding.owner(),held.binding.tablet(),request.toString(),context,
                     answer -> {
                         Runnable send = () -> {
                             if (AdvisorMod.state(server) != state || server.getPlayerList().getPlayer(holder) != player
@@ -219,6 +229,11 @@ final class LegacyNetwork {
         }
     }
 
+    private static boolean optedIn(JsonObject request, String name) {
+        JsonElement value = request.get(name);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
+    }
+
     private static boolean valid(ServerPlayer player, AdvisorMod.ServerState state, HeldSession held) {
         ItemStack stack = player.getItemInHand(held.hand);
         return player.isAlive() && !AdvisorMod.blockedHostClaim(player) && System.nanoTime()-held.started < java.util.concurrent.TimeUnit.MINUTES.toNanos(30)
@@ -231,16 +246,29 @@ final class LegacyNetwork {
         if (held != null && !valid(player,state,held)) close(player,state,true);
     }
 
+    static void reopenPersonalLanSessions(MinecraftServer server, AdvisorMod.ServerState state) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            HeldSession held = state.sessions.get(player.getUUID());
+            if (held != null && AdvisorMod.personalLanEligible(player,held.binding.owner())) {
+                close(player,state,"Режим личного ИИ по LAN изменился. Открой планшет заново.");
+            }
+        }
+    }
+
     static void close(ServerPlayer player, AdvisorMod.ServerState state, boolean notify) {
+        close(player,state,notify ? "Планшет закрыт: предмет сменился или был отозван." : null);
+    }
+
+    private static void close(ServerPlayer player, AdvisorMod.ServerState state, String notice) {
         HeldSession held = state.sessions.remove(player.getUUID());
         if (held == null) return;
         state.runtime.disconnect(player.getUUID());
         if (held.opened) announcePose(player,held.hand,false);
-        if (notify) {
+        if (notice != null) {
             JsonObject body = new JsonObject();
             body.addProperty("op","revoked");
             if (!held.token.isEmpty()) body.addProperty("session",held.token);
-            body.addProperty("message","Планшет закрыт: предмет сменился или был отозван.");
+            body.addProperty("message",notice);
             toPlayer(player,body.toString());
         }
     }

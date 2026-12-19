@@ -156,4 +156,43 @@ class AdvisorRuntimeTest {
             }
         }
     }
+    @Test void personalLanRequiresHostModeAndOwnTabletAndReturnsOnlyContext() throws Exception {
+        try(AdvisorRuntime runtime=new AdvisorRuntime(world)){
+            UUID id=runtime.activate(owner);
+            runtime.replaceIndex(List.of(new AdvisorRuntime.Recipe("test:copper","crafting","test:copper","Copper",List.of("test:ore"))),List.of("testmod"));
+            String requestId=UUID.randomUUID().toString();
+            op(runtime,owner,id,Map.of("op","open","lanPersonalEligible",true));
+            var opened=take("opened");
+            assertFalse(opened.get("personalLan").getAsBoolean());
+            assertFalse(runtime.personalLanEnabled());
+            op(runtime,owner,id, Map.of("op","personalContext","session",opened.get("session").getAsString(),"text","Copper","requestId",requestId));
+            assertEquals("FORBIDDEN",take("error").get("code").getAsString());
+
+            runtime.setPersonalLanEnabled(true);
+            op(runtime,owner,id,Map.of("op","open","provision",true,"lanPersonalEligible",true));
+            assertFalse(take("opened").get("personalLan").getAsBoolean());
+            op(runtime,owner,id,Map.of("op","open","local",true,"lanPersonalEligible",true));
+            assertFalse(take("opened").get("personalLan").getAsBoolean());
+
+            op(runtime,owner,id,Map.of("op","open","lanPersonalEligible",true));
+            opened=take("opened");
+            assertTrue(opened.get("personalLan").getAsBoolean());
+            assertFalse(opened.get("hasKey").getAsBoolean());
+            String token=opened.get("session").getAsString();
+            op(runtime,owner,id,Map.of("op","settings","session",token,"provider","deepseek","applyStagedKey",true));
+            assertEquals("LOCAL_PROFILE",take("error").get("code").getAsString());
+            runtime.handle(owner,owner,id,GSON.toJson(Map.of("op","personalContext","session",token,"text","Copper",
+                    "requestId",requestId,"shareInventory",true)), "player-inventory-secret",
+                    json->replies.add(JsonParser.parseString(json).getAsJsonObject()));
+            JsonObject result=take("personalContext");
+            assertEquals(requestId,result.get("requestId").getAsString());
+            assertTrue(result.get("context").getAsString().contains("testmod"));
+            assertFalse(result.get("context").getAsString().contains("player-inventory-secret"));
+            assertEquals("test:copper",result.getAsJsonArray("recipes").get(0).getAsJsonObject().get("id").getAsString());
+
+            runtime.setPersonalLanEnabled(false);
+            op(runtime,owner,id, Map.of("op","personalContext","session",token,"text","Copper","requestId",requestId));
+            assertEquals("SESSION_EXPIRED",take("error").get("code").getAsString());
+        }
+    }
 }
