@@ -23,12 +23,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import org.lwjgl.glfw.GLFW;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -47,10 +42,8 @@ public final class TabletScreen extends Screen {
     private static final Pattern INLINE = Pattern.compile("\\*\\*([^\\n*]{1,180})\\*\\*|\u0060([^\\n\u0060]{1,180})\u0060|\\*([^\\n*]{1,180})\\*");
     private static final String[] PROVIDERS = {"openai", "gemini", "claude", "ollama", "lmstudio"};
     private static final String[] PROVIDER_LABELS = {"OpenAI compatible", "Gemini", "Claude", "Ollama", "LM Studio"};
-    private static final HttpClient PROVISION_HTTP = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(8)).followRedirects(HttpClient.Redirect.NEVER).build();
-
-    private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3;
+    private static final String GEMINI_KEYS = "https://aistudio.google.com/app/apikey";
+    private static final int CHAT = 0, SETTINGS = 1, CONTEXT = 2, CREDENTIALS = 3, MODELS = 4, GEMINI_HELP = 5;
     private final Consumer<String> sender;
     private final String session;
     private final boolean ru;
@@ -59,19 +52,23 @@ public final class TabletScreen extends Screen {
     private final List<DrawRow> rows = new ArrayList<>();
     private int tab = CHAT, left, top, right, bottom, bodyL, bodyR, bodyT, bodyB;
     private int chatTop, chatBottom, contentHeight, scroll, historyPage, recipes, mods, revision;
-    private boolean owner, canUse, canSaveKey, hasKey, guestAllowed, shareContext, shareInventory;
+    private boolean owner, canUse, canSaveKey, hasKey, guestAllowed, shareContext, shareInventory, borrowed, canEdit;
     private boolean draftGuest, draftContext, draftInventory, generating, released, older, keyPending;
     private boolean toastError;
     private String notice = "", revoked = "", draftMessage = "", provider = "openai";
-    private String endpoint = "", model = "", systemPrompt = "";
-    private String draftProvider = "openai", draftEndpoint = "", draftModel = "", draftTemperature = "0.4", draftPrompt = "";
-    private String provisioningUrl = "", provisioningToken = "";
+    private String model = "", systemPrompt = "";
+    private String draftProvider = "openai", draftModel = "", draftTemperature = "0.4", draftPrompt = "";
+    private final List<ModelChoice> providerModels = new ArrayList<>();
+    private int modelPage, modelLoadTicks, afterSettingsTab = -1;
+    private boolean manualModel;
+    private String modelStatus = "";
+    private String manualModelDraft = "";
     private double temperature = 0.4;
     private boolean canRescan, indexing;
     private int indexPollTicks, rescanTicks, rescanRevision;
     private MultiLineEditBox composer;
     private MultiLineEditBox promptInput;
-    private EditBox endpointInput, modelInput, temperatureInput;
+    private EditBox modelInput, temperatureInput;
     private SecretBox keyInput;
     private Button sendButton, cancelButton, historyButton;
 
@@ -113,10 +110,30 @@ public final class TabletScreen extends Screen {
     private void onPacket(String op, JsonObject data) {
         switch (op) {
             case "settings" -> {
+                boolean savedKey = keyPending;
+                keyPending = false;
                 applySettings(data);
-                toast(str(data, "message", tr("Settings updated.", "Настройки сохранены.")), false);
-                if (tab != CHAT) arrangeWidgets();
+                toast(str(data, "message", savedKey ? tr("API key saved.", "API-ключ сохранён.")
+                    : tr("Settings updated.", "Настройки сохранены.")), false);
+                if (savedKey && hasKey) {
+                    afterSettingsTab = -1;
+                    providerModels.clear();
+                    modelStatus = "";
+                    modelPage = 0;
+                    manualModel = false;
+                    tab = MODELS;
+                    // The server starts discovery immediately after acknowledging the saved key.
+                    modelLoadTicks = 360;
+                    arrangeWidgets();
+                } else if (afterSettingsTab >= 0) {
+                    int next = afterSettingsTab;
+                    afterSettingsTab = -1;
+                    tab = next;
+                    arrangeWidgets();
+                    if (next == MODELS && providerModels.isEmpty() && mayLoadModels()) refreshModels();
+                } else if (tab != CHAT) arrangeWidgets();
             }
+            case "models" -> acceptModels(data);
             case "history" -> {
                 int page = num(data, "page", 0);
                 if (page != historyPage) return;
@@ -156,6 +173,12 @@ public final class TabletScreen extends Screen {
             }
             case "error" -> {
                 generating = false;
+                afterSettingsTab = -1;
+                if (keyPending || modelLoadTicks > 0) {
+                    keyPending = false;
+                    modelLoadTicks = 0;
+                    if (tab == CREDENTIALS || tab == MODELS) arrangeWidgets();
+                }
                 if (tab == CONTEXT && rescanTicks > 0) {
                     rescanTicks = 0;
                     arrangeWidgets();
@@ -177,24 +200,30 @@ public final class TabletScreen extends Screen {
 
     private void applySettings(JsonObject data) {
         owner = bool(data, "owner", owner);
+        canEdit = bool(data, "canEdit", owner);
         canUse = bool(data, "canUse", canUse);
         canSaveKey = bool(data, "canSaveKey", canSaveKey);
         hasKey = bool(data, "hasKey", hasKey);
+        borrowed = bool(data, "borrowed", borrowed);
         guestAllowed = bool(data, "guestAllowed", guestAllowed);
         shareContext = bool(data, "shareContext", shareContext);
         shareInventory = bool(data, "shareInventory", shareInventory);
-        provider = str(data, "provider", provider).toLowerCase(Locale.ROOT);
-        endpoint = str(data, "endpoint", endpoint);
+        String nextProvider = str(data, "provider", provider).toLowerCase(Locale.ROOT);
+        if (!nextProvider.equals(provider)) {
+            providerModels.clear();
+            modelPage = 0;
+            modelLoadTicks = 0;
+            manualModel = false;
+            modelStatus = "";
+        }
+        provider = nextProvider;
         model = str(data, "model", model);
         systemPrompt = str(data, "systemPrompt", systemPrompt);
         temperature = decimal(data, "temperature", temperature);
-        provisioningUrl = str(data, "keyProvisionUrl", "");
-        provisioningToken = str(data, "keyProvisionToken", "");
         draftGuest = guestAllowed;
         draftContext = shareContext;
         draftInventory = shareInventory;
         draftProvider = provider;
-        draftEndpoint = endpoint;
         draftModel = model;
         draftPrompt = systemPrompt;
         draftTemperature = Double.toString(temperature);
@@ -212,12 +241,13 @@ public final class TabletScreen extends Screen {
     @Override protected void init() {
         if (composer != null && tab == CHAT) draftMessage = composer.getValue();
         if (tab == SETTINGS) keepSettingsDraft();
+        if (tab == MODELS && manualModel && modelInput != null) manualModelDraft = modelInput.getValue();
         arrangeWidgets();
     }
 
     private void arrangeWidgets() {
         clearWidgets();
-        composer = null; promptInput = null; endpointInput = null; modelInput = null; temperatureInput = null;
+        composer = null; promptInput = null; modelInput = null; temperatureInput = null;
         keyInput = null; sendButton = null; cancelButton = null; historyButton = null;
         int halfWidth = Math.min(268, (width - 12) / 2);
         int halfHeight = Math.min(180, (height - 10) / 2);
@@ -237,13 +267,15 @@ public final class TabletScreen extends Screen {
         int tabWidth = Math.max(35, (bodyR - bodyL - 8) / 3);
         addButton(bodyL, top + 27, tabWidth, 18, tr("Chat", "Чат"), () -> changeTab(CHAT)).active = tab != CHAT;
         addButton(bodyL + tabWidth + 4, top + 27, tabWidth, 18, tr("AI settings", "Настройки ИИ"),
-            () -> changeTab(SETTINGS)).active = tab != SETTINGS && tab != CREDENTIALS;
+            () -> changeTab(SETTINGS)).active = tab != SETTINGS && tab != CREDENTIALS && tab != MODELS && tab != GEMINI_HELP;
         addButton(bodyL + 2 * (tabWidth + 4), top + 27, tabWidth, 18, tr("Context", "Контекст"),
             () -> changeTab(CONTEXT)).active = tab != CONTEXT;
 
         if (tab == CHAT) buildChat();
         else if (tab == SETTINGS) buildSettings();
         else if (tab == CREDENTIALS) buildCredentials();
+        else if (tab == MODELS) buildModels();
+        else if (tab == GEMINI_HELP) buildGeminiHelp();
         else buildContext();
         updateButtons();
     }
@@ -251,15 +283,14 @@ public final class TabletScreen extends Screen {
     private void changeTab(int which) {
         if (tab == CHAT && composer != null) draftMessage = composer.getValue();
         if (tab == SETTINGS) keepSettingsDraft();
+        if (tab == MODELS && manualModel && modelInput != null) manualModelDraft = modelInput.getValue();
         tab = which;
         arrangeWidgets();
         if (which == CONTEXT) send("index", o -> {});
     }
 
     private void keepSettingsDraft() {
-        if (endpointInput == null) return;
-        draftEndpoint = endpointInput.getValue();
-        draftModel = modelInput.getValue();
+        if (temperatureInput == null || promptInput == null) return;
         draftTemperature = temperatureInput.getValue();
         draftPrompt = promptInput.getValue();
     }
@@ -291,11 +322,11 @@ public final class TabletScreen extends Screen {
         int first = bodyT + 10, second = first + (shortView ? 25 : 32);
         int fieldHeight = shortView ? 15 : 19;
         int footer = bodyB - 19;
-        addButton(bodyL, first, col, fieldHeight, providerLabel(draftProvider), this::cycleProvider).active = owner;
-        endpointInput = edit(x2, first, col, fieldHeight, tr("Approved endpoint", "Разрешённый адрес"),
-            draftEndpoint, 320, owner);
-        modelInput = edit(bodyL, second, col, fieldHeight, tr("Model", "Модель"), draftModel, 120, owner);
-        temperatureInput = edit(x2, second, col, fieldHeight, tr("Temperature", "Температура"), draftTemperature, 8, owner);
+        addButton(bodyL, first, col, fieldHeight, providerLabel(draftProvider) + "  ›", this::cycleProvider)
+            .active = profileEditable();
+        String modelLabel = draftModel.isBlank() ? tr("Choose a model", "Выбрать модель") : draftModel + "  ›";
+        addButton(bodyL, second, col, fieldHeight, modelLabel, () -> goAfterSettings(MODELS)).active = profileEditable();
+        temperatureInput = edit(x2, second, col, fieldHeight, tr("Temperature", "Температура"), draftTemperature, 8, profileEditable());
         int promptY = second + fieldHeight + 13;
         int promptHeight = Math.max(13, footer - promptY - 5);
         promptInput = new MultiLineEditBox(font, bodyL, promptY, total, promptHeight,
@@ -303,34 +334,159 @@ public final class TabletScreen extends Screen {
             Component.literal(tr("System prompt", "Системный промпт")));
         promptInput.setCharacterLimit(1024);
         promptInput.setValue(draftPrompt);
-        if (owner) addRenderableWidget(promptInput);
+        if (profileEditable()) addRenderableWidget(promptInput);
         int third = Math.max(33, (total - 8) / 3);
-        addButton(bodyL, footer, third, 19, tr("Save", "Сохранить"), this::saveSettings);
+        addButton(bodyL, footer, third, 19, tr("Save", "Сохранить"), this::saveSettings).active = profileEditable();
         addButton(bodyL + third + 4, footer, third, 19, tr("Test connection", "Проверить связь"),
-            () -> send("test", o -> {})).active = owner;
+            () -> send("test", o -> {})).active = profileEditable() && !model.isBlank()
+                && provider.equals(draftProvider) && model.equals(draftModel);
         addButton(bodyL + 2 * (third + 4), footer, third, 19, tr("API key", "API-ключ"),
-            () -> changeTab(CREDENTIALS)).active = owner;
+            () -> goAfterSettings(CREDENTIALS));
     }
 
     private void buildCredentials() {
         int total = bodyR - bodyL;
         int editY = bodyT + 42;
-        keyInput = new SecretBox(bodyL, editY, total, 20);
-        keyInput.setMaxLength(2048);
-        keyInput.active = localKeyAllowed() || dedicatedUrl() != null;
-        addRenderableWidget(keyInput);
+        if (localKeyAllowed()) {
+            keyInput = new SecretBox(bodyL, editY, total, 20);
+            keyInput.setMaxLength(2048);
+            keyInput.active = !keyPending;
+            addRenderableWidget(keyInput);
+        }
         int footer = bodyB - 19;
         int b = Math.max(44, (total - 8) / 3);
-        URI destination = dedicatedUrl();
-        if (destination != null && font.width(authority(destination)) > total - 7) keyInput.active = false;
         addButton(bodyL, footer, b, 19, tr("Back", "Назад"), () -> changeTab(SETTINGS));
-        addButton(bodyL + b + 4, footer, b, 19, tr("Save key", "Записать ключ"), this::saveKey)
-            .active = keyInput.active && !keyPending;
+        addButton(bodyL + b + 4, footer, b, 19, tr("Save key", "Сохранить ключ"), this::saveKey)
+            .active = localKeyAllowed() && !keyPending;
         addButton(bodyL + 2 * (b + 4), footer, b, 19, tr("Remove key", "Удалить ключ"),
             () -> {
-                keyInput.setValue("");
+                if (keyInput != null) keyInput.setValue("");
                 send("settings", data -> data.addProperty("clearKey", true));
-            }).active = hasKey && !keyPending;
+            }).active = localKeyAllowed() && hasKey && !keyPending;
+        if ("gemini".equals(provider) && profileEditable()) {
+            int w = Math.min(122, Math.max(68, total / 3));
+            addButton(bodyR - w, bodyT, w, 15, tr("Get Gemini key", "Где взять ключ?"), () -> changeTab(GEMINI_HELP));
+        }
+    }
+
+    private void buildGeminiHelp() {
+        int total = bodyR - bodyL;
+        int half = (total - 5) / 2;
+        addButton(bodyL, bodyB - 19, half, 19, tr("Back to key", "Назад к ключу"), () -> changeTab(CREDENTIALS));
+        addButton(bodyR - half, bodyB - 19, half, 19, tr("Copy AI Studio link", "Скопировать ссылку"), () -> {
+            Minecraft.getInstance().keyboardHandler.setClipboard(GEMINI_KEYS);
+            toast(tr("AI Studio link copied. Open it in your browser.", "Ссылка AI Studio скопирована. Открой её в браузере."), false);
+        });
+    }
+
+    private int modelsPerPage() { return Math.max(1, Math.min(12, (bodyB - bodyT - 61) / 17)); }
+
+    private void buildModels() {
+        int total = bodyR - bodyL;
+        int third = Math.max(32, (total - 8) / 3);
+        int footer = bodyB - 19;
+        addButton(bodyL, footer, third, 19, tr("Back", "Назад"), () -> changeTab(SETTINGS));
+        addButton(bodyL + third + 4, footer, third, 19, tr("Refresh models", "Обновить модели"), this::refreshModels)
+            .active = profileEditable() && modelLoadTicks == 0;
+        addButton(bodyL + 2 * (third + 4), footer, third, 19,
+            manualModel ? tr("Use list", "К списку") : tr("Enter ID", "Ввести ID"), () -> {
+                if (manualModel && modelInput != null) manualModelDraft = modelInput.getValue();
+                else manualModelDraft = draftModel;
+                manualModel = !manualModel;
+                arrangeWidgets();
+            }).active = profileEditable();
+        if (manualModel) {
+            int actionW = Math.min(90, total / 3);
+            modelInput = edit(bodyL, bodyT + 27, total - actionW - 5, 19, tr("Exact model ID", "Точный ID модели"),
+                manualModelDraft, 120, profileEditable());
+            addButton(bodyR - actionW, bodyT + 27, actionW, 19, tr("Select", "Выбрать"),
+                () -> selectModel(modelInput.getValue().trim())).active = profileEditable();
+            return;
+        }
+        int pageSize = modelsPerPage();
+        int pages = Math.max(1, (providerModels.size() + pageSize - 1) / pageSize);
+        modelPage = clamp(modelPage, 0, pages - 1);
+        int topRows = bodyT + 22;
+        for (int i = 0; i < pageSize && modelPage * pageSize + i < providerModels.size(); i++) {
+            ModelChoice model = providerModels.get(modelPage * pageSize + i);
+            String caption = (model.id.equals(draftModel) ? "✓ " : "") + model.label;
+            if (!model.label.equals(model.id)) caption += "  ·  " + model.id;
+            addButton(bodyL, topRows + i * 17, total, 16, caption, () -> selectModel(model.id)).active = profileEditable();
+        }
+        int nav = footer - 17;
+        int navW = Math.min(75, total / 4);
+        addButton(bodyL, nav, navW, 15, "‹", () -> { modelPage--; arrangeWidgets(); }).active = modelPage > 0;
+        addButton(bodyR - navW, nav, navW, 15, "›", () -> { modelPage++; arrangeWidgets(); }).active = modelPage + 1 < pages;
+    }
+
+    private void acceptModels(JsonObject data) {
+        if (!provider.equals(str(data, "provider", provider))) return;
+        modelLoadTicks = 0;
+        modelStatus = str(data, "message", "");
+        providerModels.clear();
+        for (JsonElement item : list(data, "models")) {
+            if (providerModels.size() >= 240) break;
+            if (!item.isJsonObject()) continue;
+            JsonObject candidate = item.getAsJsonObject();
+            String id = str(candidate, "id", "").strip();
+            if (!validModelId(id) || providerModels.stream().anyMatch(m -> m.id.equals(id))) continue;
+            String label = limited(str(candidate, "label", id).strip(), 160);
+            providerModels.add(new ModelChoice(id, label.isBlank() ? id : label));
+        }
+        if (tab == MODELS) {
+            if (manualModel && modelInput != null) manualModelDraft = modelInput.getValue();
+            arrangeWidgets();
+        }
+    }
+
+    private boolean mayLoadModels() {
+        return profileEditable() && (hasKey || "ollama".equals(provider) || "lmstudio".equals(provider));
+    }
+
+    private void refreshModels() {
+        if (!profileEditable() || modelLoadTicks > 0) return;
+        if (!mayLoadModels()) {
+            modelStatus = tr("Save your API key first.", "Сначала сохрани API-ключ.");
+            if (tab == MODELS) arrangeWidgets();
+            return;
+        }
+        if (manualModel && modelInput != null) manualModelDraft = modelInput.getValue();
+        modelLoadTicks = 360;
+        modelStatus = "";
+        send("models", data -> {});
+        if (tab == MODELS) arrangeWidgets();
+    }
+
+    private static boolean validModelId(String id) {
+        return !id.isBlank() && id.length() <= 120 && id.chars().allMatch(c ->
+            c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            || c == '_' || c == '.' || c == ':' || c == '/' || c == '-' || c == '@' || c == '+');
+    }
+
+    private void selectModel(String id) {
+        if (!profileEditable() || !validModelId(id)) {
+            toast(tr("Enter a valid model ID.", "Введи точный ID модели."), true);
+            return;
+        }
+        draftModel = id;
+        afterSettingsTab = SETTINGS;
+        if (!sendSettings()) afterSettingsTab = -1;
+    }
+
+    private boolean profileEditable() { return owner && canEdit && !borrowed; }
+
+    private void goAfterSettings(int next) {
+        if (!profileEditable()) { changeTab(next); return; }
+        keepSettingsDraft();
+        boolean changed = !provider.equals(draftProvider) || !model.equals(draftModel)
+            || !systemPrompt.equals(draftPrompt) || !Double.toString(temperature).equals(draftTemperature);
+        if (!changed) {
+            changeTab(next);
+            if (next == MODELS && providerModels.isEmpty() && mayLoadModels()) refreshModels();
+            return;
+        }
+        afterSettingsTab = next;
+        if (!sendSettings()) afterSettingsTab = -1;
     }
 
     private void buildContext() {
@@ -345,7 +501,7 @@ public final class TabletScreen extends Screen {
         addButton(bodyL + third + 4, row, third, 16, (draftInventory ? "✓ " : "○ ") + tr("Inventory", "Инвентарь"),
             () -> { draftInventory = !draftInventory; savePrivacy(); arrangeWidgets(); }).active = draftContext;
         addButton(bodyL + 2 * (third + 4), row, third, 16, (draftGuest ? "✓ " : "○ ") + tr("Guest access", "Доступ гостям"),
-            () -> { draftGuest = !draftGuest; savePrivacy(); arrangeWidgets(); }).active = owner;
+            () -> { draftGuest = !draftGuest; savePrivacy(); arrangeWidgets(); }).active = profileEditable();
         addButton(bodyL, bodyB - 19, b, 19, tr("Refresh status", "Обновить статус"), () -> send("index", o -> {}));
         addButton(bodyL + b + 6, bodyB - 19, b, 19, tr("Rebuild recipes", "Пересканировать"), this::requestRescan)
             .active = canRescan && rescanTicks == 0 && !indexing;
@@ -376,8 +532,6 @@ public final class TabletScreen extends Screen {
         keepSettingsDraft();
         int next = (providerIndex(draftProvider) + 1) % PROVIDERS.length;
         draftProvider = PROVIDERS[next];
-        // An explicit new endpoint must be entered for a non-default, server-approved deployment.
-        draftEndpoint = "";
         draftModel = "";
         arrangeWidgets();
     }
@@ -389,23 +543,24 @@ public final class TabletScreen extends Screen {
 
     private static String providerLabel(String value) { return PROVIDER_LABELS[providerIndex(value)]; }
 
-    private void saveSettings() {
+    private void saveSettings() { sendSettings(); }
+
+    private boolean sendSettings() {
         keepSettingsDraft();
         double next = temperature;
-        if (owner) {
+        if (profileEditable()) {
             try {
                 next = Double.parseDouble(draftTemperature.replace(',', '.'));
                 if (!Double.isFinite(next) || next < 0 || next > 1) throw new NumberFormatException();
             } catch (NumberFormatException bad) {
                 toast(tr("Temperature must be 0–1.", "Температура должна быть от 0 до 1."), true);
-                return;
+                return false;
             }
         }
         double amount = next;
         send("settings", data -> {
-            if (owner) {
+            if (profileEditable()) {
                 data.addProperty("provider", draftProvider);
-                data.addProperty("endpoint", draftEndpoint.trim());
                 data.addProperty("model", draftModel.trim());
                 data.addProperty("temperature", amount);
                 data.addProperty("systemPrompt", draftPrompt);
@@ -414,85 +569,38 @@ public final class TabletScreen extends Screen {
             data.addProperty("shareContext", draftContext);
             data.addProperty("shareInventory", draftInventory);
         });
+        return true;
     }
 
     private void savePrivacy() {
         send("settings", data -> {
-            if (owner) data.addProperty("guestAllowed", draftGuest);
+            if (profileEditable()) data.addProperty("guestAllowed", draftGuest);
             data.addProperty("shareContext", draftContext);
             data.addProperty("shareInventory", draftInventory);
         });
     }
 
     private boolean localKeyAllowed() {
-        return owner && canSaveKey && Minecraft.getInstance().getSingleplayerServer() != null
-            && !Minecraft.getInstance().getSingleplayerServer().isPublished();
-    }
-
-    private URI dedicatedUrl() {
-        if (!owner || provisioningToken.isBlank() || Minecraft.getInstance().getConnection() == null
-            || Minecraft.getInstance().getSingleplayerServer() != null) return null;
-        try {
-            URI uri = URI.create(provisioningUrl);
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
-                || uri.getFragment() != null || uri.getQuery() != null || !"/v1/key".equals(uri.getPath())) return null;
-            return uri;
-        } catch (IllegalArgumentException wrong) {
-            return null;
-        }
-    }
-
-    private static String authority(URI uri) {
-        return uri.getHost() + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
+        return profileEditable() && canSaveKey && Minecraft.getInstance().getSingleplayerServer() != null;
     }
 
     private void saveKey() {
-        if (keyInput == null || keyPending || !owner) return;
+        if (keyInput == null || keyPending || !localKeyAllowed()) return;
         String value = keyInput.getValue().trim();
         keyInput.setValue("");
         if (value.isEmpty() || value.length() > 2048 || value.chars().anyMatch(c -> c < 33 || c > 126)) {
             toast(tr("Enter a valid API key.", "Введи действующий API-ключ."), true);
             return;
         }
-        if (localKeyAllowed()) {
-            try {
-                AdvisorRuntime.stageLocalKey(UUID.fromString(session), value);
-                send("settings", data -> data.addProperty("applyStagedKey", true));
-            } catch (RuntimeException refused) {
-                toast(tr("The local key could not be stored.", "Не удалось сохранить локальный ключ."), true);
-            }
-            return;
+        try {
+            AdvisorRuntime.stageLocalKey(UUID.fromString(session), value);
+            keyPending = true;
+            send("settings", data -> data.addProperty("applyStagedKey", true));
+            arrangeWidgets();
+        } catch (RuntimeException refused) {
+            keyPending = false;
+            toast(tr("The local key could not be stored.", "Не удалось сохранить локальный ключ."), true);
         }
-        URI uri = dedicatedUrl();
-        if (uri == null) {
-            toast(tr("The server did not provide a secure key endpoint.", "Сервер не предоставил защищённый адрес для ключа."), true);
-            return;
-        }
-        JsonObject body = new JsonObject();
-        body.addProperty("token", provisioningToken);
-        body.addProperty("key", value);
-        body.addProperty("provider", provider);
-        body.addProperty("endpoint", endpoint);
-        provisioningToken = "";
-        keyPending = true;
-        toast(tr("Saving key over HTTPS…", "Сохранение ключа по HTTPS…"), false);
-        arrangeWidgets();
-        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(12))
-            .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8)).build();
-        PROVISION_HTTP.sendAsync(request, HttpResponse.BodyHandlers.discarding()).whenComplete((result, error) ->
-            Minecraft.getInstance().execute(() -> {
-                if (released || Minecraft.getInstance().screen != this) return;
-                keyPending = false;
-                if (error == null && result.statusCode() >= 200 && result.statusCode() < 300) {
-                    hasKey = true;
-                    toast(tr("API key saved.", "API-ключ сохранён."), false);
-                } else {
-                    toast(tr("Key was not saved. Reopen the tablet for a fresh permit.",
-                        "Ключ не сохранён. Открой планшет заново, чтобы получить новое разрешение."), true);
-                }
-                if (tab == CREDENTIALS) arrangeWidgets();
-            }));
     }
 
     private void submitChat() {
@@ -654,6 +762,8 @@ public final class TabletScreen extends Screen {
             if (tab == CHAT) renderChat(g);
             else if (tab == SETTINGS) renderSettings(g);
             else if (tab == CREDENTIALS) renderCredentials(g);
+            else if (tab == MODELS) renderModels(g);
+            else if (tab == GEMINI_HELP) renderGeminiHelp(g);
             else renderContext(g);
         } else {
             int y = bodyT + 7;
@@ -664,7 +774,8 @@ public final class TabletScreen extends Screen {
             }
         }
         g.fill(bodyL, bottom - 19, bodyR, bottom - 18, LINE);
-        String status = !notice.isBlank() ? notice : (owner ? tr("OWNER MODE", "РЕЖИМ ВЛАДЕЛЬЦА")
+        String status = !notice.isBlank() ? notice : (borrowed ? tr("LAN · host profile, read-only", "СЕТЬ · профиль хоста, только чтение")
+            : owner ? tr("OWNER MODE", "РЕЖИМ ВЛАДЕЛЬЦА")
             : tr("GUEST MODE · owner's provider", "ГОСТЕВОЙ РЕЖИМ · провайдер владельца"));
         g.drawString(font, shorten(status, Math.max(0, bodyR - bodyL)), bodyL, bottom - 14, toastError ? ALERT : MUTED, false);
         super.render(g, mouseX, mouseY, tick);
@@ -718,34 +829,72 @@ public final class TabletScreen extends Screen {
         boolean shortView = bodyB - bodyT < 120;
         int first = bodyT + 10, second = first + (shortView ? 25 : 32), fieldH = shortView ? 15 : 19;
         g.drawString(font, tr("Provider", "Провайдер"), bodyL, first - 10, MUTED, false);
-        g.drawString(font, shorten(tr("Approved endpoint", "Разрешённый адрес"), col), bodyL + col + 5, first - 10, MUTED, false);
+        String connection = "ollama".equals(draftProvider) || "lmstudio".equals(draftProvider)
+            ? tr("Local API · automatic", "Локальный API · автоматически")
+            : tr("Official API · automatic", "Официальный API · автоматически");
+        g.drawString(font, shorten(connection, col), bodyL + col + 5, first + 3, ACCENT, false);
         g.drawString(font, tr("Model", "Модель"), bodyL, second - 10, MUTED, false);
         g.drawString(font, tr("Temperature", "Температура"), bodyL + col + 5, second - 10, MUTED, false);
-        g.drawString(font, owner ? tr("System prompt", "Системный промпт") : tr("Owner-managed profile", "Профиль настраивает владелец"),
+        g.drawString(font, profileEditable() ? tr("System prompt", "Системный промпт")
+            : borrowed ? tr("Managed by the LAN host", "Настраивает хост мира") : tr("Owner-managed profile", "Профиль настраивает владелец"),
             bodyL, second + fieldH + 3, MUTED, false);
     }
 
     private void renderCredentials(GuiGraphics g) {
-        String status = hasKey ? tr("API KEY CONFIGURED · write-only", "КЛЮЧ НАСТРОЕН · только запись")
-            : tr("NO API KEY · write-only", "КЛЮЧ НЕ ЗАДАН · только запись");
-        g.drawString(font, shorten(status, bodyR - bodyL), bodyL, bodyT + 1, hasKey ? ACCENT : MUTED, false);
-        URI allowed = dedicatedUrl();
+        int total = bodyR - bodyL;
+        int labelWidth = "gemini".equals(provider) && profileEditable() ? total - Math.min(122, Math.max(68, total / 3)) - 6 : total;
+        String status = hasKey ? tr("API KEY CONFIGURED", "API-КЛЮЧ НАСТРОЕН") : tr("NO API KEY", "КЛЮЧ НЕ ЗАДАН");
+        g.drawString(font, shorten(status, labelWidth), bodyL, bodyT + 3, hasKey ? ACCENT : MUTED, false);
         String description;
-        if (localKeyAllowed()) description = tr("Stored locally. Never sent in a Minecraft packet.",
-            "Хранится локально. Через игровые пакеты не передаётся.");
-        else if (allowed != null) {
-            String host = authority(allowed);
-            // Display the entire hostname, wrapping instead of hiding the destination.
-            description = tr("Save sends this key over HTTPS to:", "Ключ будет отправлен по HTTPS на:") + "\n" + host;
-        } else description = tr("This server did not configure secure key entry.", "На сервере не настроен защищённый ввод ключа.");
-        int y = bodyT + 14;
-        for (FormattedCharSequence row : font.split(Component.literal(description), Math.max(35, bodyR - bodyL))) {
-            if (y >= bodyT + 40) break;
+        if (borrowed) description = tr("This LAN tablet uses the host's key. The key is not shared with guests.",
+            "Планшет использует ключ хоста мира. Сам ключ гостям не передаётся.");
+        else if (!owner) description = tr("Only the tablet owner can edit the key.", "Ключ меняет только владелец профиля.");
+        else if (localKeyAllowed()) description = tr("Paste your provider's API key. It stays on this computer.",
+            "Вставь API-ключ провайдера. Ключ остаётся на этом компьютере.");
+        else description = tr("On dedicated servers, the administrator manages keys. No key is sent from this screen.",
+            "На выделенном сервере ключи настраивает администратор. Экран не отправляет ключ.");
+        drawWrapped(g, description, bodyT + 18, localKeyAllowed() ? bodyT + 41 : bodyB - 22);
+        if (localKeyAllowed() && bodyB - bodyT >= 105) {
+            String next = tr("Save the key, then choose a model from the loaded list.", "Сохрани ключ, затем выбери модель из списка.");
+            g.drawString(font, shorten(next, total), bodyL, bodyT + 67, MUTED, false);
+        }
+    }
+
+    private void renderModels(GuiGraphics g) {
+        int total = bodyR - bodyL;
+        String title = providerLabel(provider) + "  /  " + tr("Models", "Модели");
+        g.drawString(font, shorten(title, total), bodyL, bodyT + 1, ACCENT, false);
+        if (manualModel) {
+            g.drawString(font, shorten(tr("Exact API model ID", "Точный ID модели из API"), total), bodyL, bodyT + 16, MUTED, false);
+            return;
+        }
+        String help = modelLoadTicks > 0 ? tr("Loading available models…", "Загружаю доступные модели…")
+            : !modelStatus.isBlank() ? modelStatus
+            : !providerModels.isEmpty() ? tr("Click a model to select it.", "Нажми на модель, чтобы выбрать её.")
+            : mayLoadModels() ? tr("Refresh or enter an exact ID.", "Обнови список или введи ID.")
+            : tr("Save your API key first.", "Сначала сохрани API-ключ.");
+        g.drawString(font, shorten(help, total), bodyL, bodyT + 12, MUTED, false);
+        int pages = Math.max(1, (providerModels.size() + modelsPerPage() - 1) / modelsPerPage());
+        String page = (modelPage + 1) + " / " + pages;
+        g.drawString(font, page, bodyL + (total - font.width(page)) / 2, bodyB - 32, MUTED, false);
+    }
+
+    private void renderGeminiHelp(GuiGraphics g) {
+        String title = tr("Get a Gemini API key", "Как получить ключ Gemini");
+        g.drawString(font, shorten(title, bodyR - bodyL), bodyL, bodyT + 2, ACCENT, false);
+        String overview = tr("Open Google AI Studio and choose Create API key. Copy it, then paste it here.",
+            "В Google AI Studio нажми Create API key, скопируй ключ и вставь его в планшет.")
+            + "\n" + tr("Free-tier access depends on model and quota.", "Бесплатный доступ зависит от модели и квоты.");
+        drawWrapped(g, overview, bodyT + 16, bodyB - 22);
+    }
+
+    private void drawWrapped(GuiGraphics g, String value, int first, int limit) {
+        int y = first;
+        for (FormattedCharSequence row : font.split(Component.literal(value), Math.max(35, bodyR - bodyL))) {
+            if (y > limit) break;
             g.drawString(font, row, bodyL, y, MUTED, false);
             y += ROW;
         }
-        String detail = tr("Save provider and model in settings before sending a key.", "Сначала сохрани провайдера и модель в настройках.");
-        if (bodyB - bodyT >= 105) g.drawString(font, shorten(detail, bodyR - bodyL), bodyL, bodyT + 66, MUTED, false);
     }
 
     private void renderContext(GuiGraphics g) {
@@ -771,6 +920,10 @@ public final class TabletScreen extends Screen {
     @Override public void tick() {
         super.tick();
         if (!released && canUse) itemHints.tick();
+        if (modelLoadTicks > 0 && --modelLoadTicks == 0 && !released) {
+            modelStatus = tr("Model list not received. Try refreshing or enter an ID.", "Список не получен. Обнови его или введи ID.");
+            if (tab == MODELS) arrangeWidgets();
+        }
         if (rescanTicks > 0 && --rescanTicks == 0 && tab == CONTEXT && !released) arrangeWidgets();
         if (tab == CONTEXT && (indexing || rescanTicks > 0) && !released && ++indexPollTicks >= 40) {
             indexPollTicks = 0;
@@ -887,6 +1040,7 @@ public final class TabletScreen extends Screen {
         }
     }
 
+    private record ModelChoice(String id, String label) {}
     private record Entry(String role, String text, List<Recipe> recipes) {}
     private record Recipe(String id, String type, String outputId, String name, List<String> ingredients) {}
     private record DrawRow(int y, FormattedCharSequence content, int color, ItemStack icon, boolean card) {}

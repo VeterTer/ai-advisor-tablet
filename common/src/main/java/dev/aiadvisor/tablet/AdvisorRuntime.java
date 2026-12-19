@@ -16,14 +16,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public final class AdvisorRuntime implements AutoCloseable {
     public record Recipe(String id,String type,String outputId,String outputName,List<String> ingredients) {}
     private record Book(long revision,List<Recipe> recipes,List<String> mods) {}
-    private record Session(UUID holder,UUID owner,UUID tablet,UUID id,boolean local,boolean authenticated,long expires) {}
+    private record Session(UUID holder,UUID owner,UUID tablet,UUID id,boolean local,boolean borrowed,boolean authenticated,long expires) {}
     private record Pref(boolean context,boolean inventory) {}
     private record StoredLine(String role,String text,List<Recipe> recipes) {}
     private record Pending(UUID id,Session session,CompletableFuture<String> future) {}
     private record Staged(String key,long expires) {}
-    private record Grant(Session session,String provider,String origin,long expires) {}
     private static final class Profile {
-        String provider="openai", endpoint="", model="", systemPrompt="";
+        String provider="openai", model="", systemPrompt="";
         double temperature=0.3;
         boolean guestAllowed=false;
         Map<UUID,List<StoredLine>> threads=new LinkedHashMap<>();
@@ -48,19 +47,32 @@ public final class AdvisorRuntime implements AutoCloseable {
     private final Map<UUID,Integer> dailyOwner=new HashMap<>();
     private final Map<String,Integer> dailyGuest=new HashMap<>();
     private LocalDate usageDay=LocalDate.now(ZoneOffset.UTC);
-    private final Map<String,Grant> grants=new HashMap<>();
+    private final Map<UUID,CompletableFuture<List<AiClient.Model>>> modelRequests=new HashMap<>();
+    private final Map<UUID,Long> lastModelRequest=new HashMap<>();
     private final ExecutorService store=Executors.newSingleThreadExecutor(named("advisor-persistence"));
     private final ExecutorService indexer=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(32),named("advisor-index"));
     private final AiClient localAi;
     private final AiClient serverAi;
     private final AdvisorVault vault;
-    private final AdvisorProvision provisioning;
     private final Set<String> approvedOrigins;
+    private final Map<String,String> endpoints;
     private volatile Book book=new Book(0,List.of(),List.of());
     private long revision=0;
     private boolean dirty=false, closed=false, capturing=false;
 
     public AdvisorRuntime(Path worldDir) {
+        this(worldDir, providerOverrides());
+    }
+    private static Map<String,String> providerOverrides() {
+        Map<String,String> map=new HashMap<>();
+        for(String id:PROVIDERS) {
+            String value=env("AI_ADVISOR_ENDPOINT_"+id.toUpperCase(Locale.ROOT)).strip();
+            if(!value.isBlank())map.put(id,value);
+        }
+        return map;
+    }
+    AdvisorRuntime(Path worldDir,Map<String,String> overrides) {
+        endpoints=Map.copyOf(overrides);
         world=worldDir.toAbsolutePath().normalize();
         idsFile=world.resolve("data/ai-advisor-tablet/active.json");
         profilesFile=world.resolve("data/ai-advisor-tablet/profiles.json");
@@ -68,7 +80,6 @@ public final class AdvisorRuntime implements AutoCloseable {
         localAi=new AiClient(approvedOrigins,true);
         serverAi=new AiClient(approvedOrigins,false);
         vault=new AdvisorVault(world);
-        provisioning=AdvisorProvision.fromEnvironment(this::provision);
         load();
     }
     public static synchronized void stageLocalKey(UUID session,String key) {
@@ -148,7 +159,8 @@ public final class AdvisorRuntime implements AutoCloseable {
         localLookups.remove(holder);
         if(s==null)return;
         LOCAL_KEYS.remove(s.id);LOCAL_SESSIONS.remove(s.id);
-        grants.values().removeIf(g->g.session.id.equals(s.id));
+        stopModelRequest(holder);
+        lastModelRequest.remove(holder);
         cancel(s);
     }
     private void cancel(Session s) {
@@ -237,7 +249,8 @@ public final class AdvisorRuntime implements AutoCloseable {
     private static void status(Consumer<String> r, Session s,String state,String msg) {
         JsonObject e=packet("status",s);e.addProperty("state",state);if(!msg.isEmpty())e.addProperty("message",msg);send(r,e);
     }
-    private static String origin(Profile p){return origin(p.provider,p.endpoint);}
+    private String endpoint(String provider){return endpoints.getOrDefault(provider,"");}
+    private static boolean useLocal(Session s){return s.local||s.borrowed;}
     private static String origin(String provider,String endpoint) {
         String fallback=switch(provider) {
             case "openai" -> "https://api.openai.com";
@@ -267,53 +280,32 @@ public final class AdvisorRuntime implements AutoCloseable {
     }
     private String scope(Session s,String provider,String endpoint,String model,double temp,String prompt) {
         var cfg=new AiClient.Config(provider,endpoint,model,temp,prompt);
-        return (s.local?"local|":"dedicated|")+(s.local?localAi:serverAi).credentialScope(cfg);
+        return (useLocal(s)?"local|":"dedicated|")+ai(s).credentialScope(cfg);
     }
     private String scope(Session s,Profile p) {
-        return scope(s,p.provider,p.endpoint,p.model,p.temperature,p.systemPrompt);
+        return scope(s,p.provider,endpoint(p.provider),p.model,p.temperature,p.systemPrompt);
     }
     private String key(Session s,Profile p) {
-        if(!s.local&&!s.authenticated)return "";
+        if(!useLocal(s)&&!s.authenticated)return "";
         try {
             String stored=vault.read(s.owner,p.provider,scope(s,p));
             if(!stored.isEmpty())return stored;
         } catch(AiClient.Failure ex) {return "";}
           catch(IOException|RuntimeException ex) {LOG.warning("Advisor secret store is unavailable");}
-        if(!s.local && p.endpoint.isBlank())return env("AI_ADVISOR_KEY_"+s.owner.toString().replace("-","").toUpperCase(Locale.ROOT)+"_"+p.provider.toUpperCase(Locale.ROOT));
+        if(!useLocal(s) && endpoint(p.provider).isBlank())return env("AI_ADVISOR_KEY_"+s.owner.toString().replace("-","").toUpperCase(Locale.ROOT)+"_"+p.provider.toUpperCase(Locale.ROOT));
         return "";
     }
     private void settings(Consumer<String> r,Session s,Profile p,String op) {
         JsonObject o=packet(op,s);boolean owner=s.holder.equals(s.owner);
-        o.addProperty("owner",owner);o.addProperty("canUse",owner||p.guestAllowed);
+        o.addProperty("owner",owner);o.addProperty("canEdit",owner&&(s.local||s.authenticated));
+        o.addProperty("canUse",owner||p.guestAllowed);o.addProperty("borrowed",s.borrowed);
         o.addProperty("canSaveKey",owner&&s.local);o.addProperty("hasKey",!key(s,p).isEmpty());
         o.addProperty("guestAllowed",p.guestAllowed);
         Pref pref=prefs.getOrDefault(s.holder,new Pref(false,false));
         o.addProperty("shareContext",pref.context);o.addProperty("shareInventory",pref.inventory);
-        o.addProperty("provider",p.provider);o.addProperty("endpoint",p.endpoint);o.addProperty("model",p.model);
+        o.addProperty("provider",p.provider);o.addProperty("model",p.model);
         o.addProperty("temperature",p.temperature);o.addProperty("systemPrompt",p.systemPrompt);
-        if(owner&&!s.local&&s.authenticated&&provisioning!=null&&!origin(p).isBlank()&&!p.model.isBlank()) {
-            grants.entrySet().removeIf(e->e.getValue().expires<System.currentTimeMillis() || e.getValue().session.id.equals(s.id));
-            if(grants.size()<256) {
-                String token=UUID.randomUUID().toString()+UUID.randomUUID();
-                try{grants.put(token,new Grant(s,p.provider,scope(s,p),System.currentTimeMillis()+120_000));}
-                catch(AiClient.Failure ex){send(r,o);return;}
-                o.addProperty("keyProvisionUrl",provisioning.url());o.addProperty("keyProvisionToken",token);
-            }
-        }
         send(r,o);
-    }
-    private synchronized boolean provision(String token,String key,String provider,String endpoint) {
-        Grant grant=grants.remove(token);
-        if(grant==null||closed||grant.expires<System.currentTimeMillis()||!valid(grant.session))return false;
-        Profile p=profiles.get(grant.session.owner);
-        if(p==null||!p.provider.equals(grant.provider)||!provider.equals(grant.provider)
-                ||!permitted(p.provider,p.endpoint,false)||!validKey(key))return false;
-        try {
-            if(!scope(grant.session,p).equals(grant.origin)
-                    ||!scope(grant.session,provider,endpoint,p.model,p.temperature,p.systemPrompt).equals(grant.origin))return false;
-            vault.put(grant.session.owner,p.provider,grant.origin,key);return true;
-        }
-        catch(IOException|RuntimeException ex) {return false;}
     }
     private static boolean validKey(String k) {
         return k!=null && !k.isBlank() && k.length()<=2048 && k.chars().allMatch(c->c>=33&&c<=126);
@@ -358,7 +350,9 @@ public final class AdvisorRuntime implements AutoCloseable {
                 error(reply,null,"TABLET_IN_USE","У этого планшета уже есть активная сессия.");return;
             }
             disconnect(holder);
-            Session newSession=new Session(holder,owner,tablet,UUID.randomUUID(),bool(request,"local",false),bool(request,"provision",false),System.currentTimeMillis()+SESSION_MS);
+            boolean local=holder.equals(owner)&&bool(request,"local",false);
+            boolean borrowed=!holder.equals(owner)&&bool(request,"borrowed",false);
+            Session newSession=new Session(holder,owner,tablet,UUID.randomUUID(),local,borrowed,bool(request,"provision",false),System.currentTimeMillis()+SESSION_MS);
             Profile p=profiles.computeIfAbsent(owner,k->new Profile());
             if(!holder.equals(owner)&&!p.guestAllowed){error(reply,null,"GUEST_DENIED","Владелец не разрешил гостевой доступ.");return;}
             sessions.put(holder,newSession);
@@ -376,6 +370,7 @@ public final class AdvisorRuntime implements AutoCloseable {
             case "index","rescan" -> index(reply,s);
             case "history" -> history(reply,s,p,number(request,"page",0,8));
             case "settings" -> update(reply,s,p,request);
+            case "models" -> models(reply,s,p);
             case "chat","test" -> start(reply,s,p,request,op,safe(playerContext,1400));
             default -> error(reply,s,"BAD_PACKET","Неизвестное действие планшета.");
         }
@@ -387,15 +382,19 @@ public final class AdvisorRuntime implements AutoCloseable {
         if(!s.holder.equals(s.owner)){settings(reply,s,p,"settings");return;}
         if(!s.local&&!s.authenticated){error(reply,s,"AUTH_REQUIRED","Изменение профиля доступно в одиночной игре или на сервере с проверкой аккаунтов.");return;}
         String provider=text(q,"provider",p.provider,18).trim().toLowerCase(Locale.ROOT);
-        String endpoint=text(q,"endpoint",p.endpoint,320).trim();
+        String endpoint=endpoint(provider);
         if(!PROVIDERS.contains(provider)||!permitted(provider,endpoint,s.local)){
-            error(reply,s,"BLOCKED_ENDPOINT","Этот адрес или провайдер не разрешён.");return;
+            error(reply,s,"BLOCKED_ENDPOINT","Настроенный провайдер недоступен в этом режиме.");return;
         }
-        String model=text(q,"model",p.model,120).trim(), prompt=text(q,"systemPrompt",p.systemPrompt,2000);
+        boolean providerChanged=!p.provider.equals(provider);
+        String model=text(q,"model",providerChanged?"":p.model,120).trim(), prompt=text(q,"systemPrompt",p.systemPrompt,2000);
+        if(providerChanged&&model.equals(p.model))model="";
+        model=model.startsWith("models/")&&provider.equals("gemini")?model.substring(7):model;
         double temperature=p.temperature;
         try{double x=q.get("temperature").getAsDouble();if(Double.isFinite(x))temperature=Math.max(0,Math.min(1,x));}
         catch(RuntimeException ignored){}
-        boolean clear=bool(q,"clearKey",false),change=bool(q,"applyStagedKey",false)&&s.local;
+        boolean clear=bool(q,"clearKey",false),change=bool(q,"applyStagedKey",false);
+        if((clear||change)&&!s.local){error(reply,s,"FORBIDDEN","Ключ редактируется с компьютера хоста или администратором сервера.");return;}
         if(clear||change){
             Staged staged=LOCAL_KEYS.remove(s.id);
             try {
@@ -406,12 +405,66 @@ public final class AdvisorRuntime implements AutoCloseable {
             }catch(IOException|RuntimeException ex){error(reply,s,"VAULT","Не удалось изменить ключ в защищённом хранилище.");return;}
         }
         cancel(s);
-        p.provider=provider;p.endpoint=endpoint;p.model=model;p.systemPrompt=prompt;p.temperature=temperature;
+        if(providerChanged||clear||change){stopModelRequest(s.holder);lastModelRequest.remove(s.holder);}
+        p.provider=provider;p.model=model;p.systemPrompt=prompt;p.temperature=temperature;
         p.guestAllowed=bool(q,"guestAllowed",p.guestAllowed);
         if(!p.guestAllowed)sessions.values().stream().filter(x->x.owner.equals(s.owner)&&!x.holder.equals(s.owner)).map(Session::holder).toList().forEach(this::disconnect);
         writeLater();settings(reply,s,p,"settings");
+        if(change)models(reply,s,p);
     }
-    private AiClient ai(Session s){return s.local?localAi:serverAi;}
+    private static boolean keyless(String provider){return "ollama".equals(provider)||"lmstudio".equals(provider);}
+    private AiClient ai(Session s){return useLocal(s)?localAi:serverAi;}
+    private void stopModelRequest(UUID holder) {
+        var request=modelRequests.remove(holder);
+        if(request!=null)request.cancel(true);
+    }
+    private void models(Consumer<String> reply,Session s,Profile p) {
+        if(!s.holder.equals(s.owner)||!s.local&&!s.authenticated){
+            error(reply,s,"FORBIDDEN","Список моделей обновляет владелец планшета на компьютере хоста.");return;
+        }
+        String provider=p.provider;
+        if(!permitted(provider,endpoint(provider),s.local)){error(reply,s,"BLOCKED_ENDPOINT","Провайдер недоступен в этом режиме.");return;}
+        String secret=key(s,p);
+        if(secret.isEmpty()&&!keyless(provider)){error(reply,s,"KEY_REQUIRED","Сначала сохрани ключ провайдера.");return;}
+        if(modelRequests.containsKey(s.holder))return;
+        long now=System.currentTimeMillis();
+        if(now-lastModelRequest.getOrDefault(s.holder,0L)<2500)return;
+        lastModelRequest.put(s.holder,now);
+        var request=ai(s).listModels(new AiClient.Config(provider,endpoint(provider),"",p.temperature,""),secret);
+        modelRequests.put(s.holder,request);
+        request.whenComplete((list,failure)->{
+            synchronized(this){
+                if(modelRequests.get(s.holder)!=request)return;
+                modelRequests.remove(s.holder);
+                if(!valid(s)||!profiles.get(s.owner).provider.equals(provider))return;
+                JsonObject result=packet("models",s);
+                result.addProperty("provider",provider);
+                if(failure!=null){
+                    Throwable cause=failure;
+                    while(cause instanceof CompletionException&&cause.getCause()!=null)cause=cause.getCause();
+                    String code=cause instanceof AiClient.Failure f?f.code():"UNAVAILABLE";
+                    result.addProperty("message",switch(code){
+                        case "AUTH","NO_KEY" -> "Провайдер отклонил ключ. Проверь, откуда он скопирован.";
+                        case "RATE_LIMIT" -> "Провайдер ограничил запросы. Попробуй позже.";
+                        case "TIMEOUT" -> "Провайдер не вернул список вовремя.";
+                        default -> "Не удалось загрузить модели. Проверь соединение и ключ.";
+                    });
+                    result.addProperty("error",true);
+                    result.add("models",new JsonArray());
+                }else{
+                    JsonArray entries=new JsonArray();
+                    for(var m:list.stream().limit(64).toList()){
+                        if(m.id()==null||m.id().isBlank()||m.id().length()>120)continue;
+                        JsonObject entry=new JsonObject();entry.addProperty("id",m.id());
+                        entry.addProperty("label",safe(m.label(),95));entries.add(entry);
+                    }
+                    result.add("models",entries);
+                    result.addProperty("message",entries.isEmpty()?"Провайдер не вернул подходящих моделей.":"Моделей в списке: "+entries.size());
+                }
+                send(reply,result);
+            }
+        });
+    }
     private void start(Consumer<String> reply,Session s,Profile p,JsonObject q,String op,String playerContext) {
         boolean test=op.equals("test");
         if(test&&!s.holder.equals(s.owner)){error(reply,s,"FORBIDDEN","Соединение проверяет владелец.");return;}
@@ -422,17 +475,17 @@ public final class AdvisorRuntime implements AutoCloseable {
             if(now-last<400){error(reply,s,"SLOW_DOWN","Подожди перед следующим поиском.");return;}
             localLookups.put(s.holder,now);localQuery(reply,s,user,itemHints(q));return;
         }
-        if(!s.local&&!s.authenticated){error(reply,s,"AUTH_REQUIRED","ИИ доступен в одиночной игре или на сервере с проверкой аккаунтов.");return;}
+        if(!useLocal(s)&&!s.authenticated){error(reply,s,"AUTH_REQUIRED","В LAN используй планшет хоста с включённым гостевым доступом.");return;}
         if(p.model.isBlank()){error(reply,s,"CONFIG","Укажи модель в настройках.");return;}
-        if(!permitted(p.provider,p.endpoint,s.local)){error(reply,s,"BLOCKED_ENDPOINT","Адрес не разрешён.");return;}
+        if(!permitted(p.provider,endpoint(p.provider),useLocal(s))){error(reply,s,"BLOCKED_ENDPOINT","Адрес не разрешён.");return;}
         if(pending.containsKey(s.owner)){error(reply,s,"BUSY","У профиля уже есть активный запрос.");return;}
         long now=System.currentTimeMillis();
         if(now-lastRequest.getOrDefault(s.owner,0L)<2500){error(reply,s,"SLOW_DOWN","Подожди пару секунд перед следующим запросом.");return;}
         String key=key(s,p);
-        if(key.isEmpty()&&(!s.local||!origin(p).startsWith("http://"))&&!p.provider.equals("ollama")&&!p.provider.equals("lmstudio")){
+        if(key.isEmpty()&&!keyless(p.provider)&&(!useLocal(s)||!origin(p.provider,endpoint(p.provider)).startsWith("http://"))){
             error(reply,s,"KEY_REQUIRED","Для этого провайдера нужен ключ владельца.");return;
         }
-        var cfg=new AiClient.Config(p.provider,p.endpoint,p.model,p.temperature,p.systemPrompt);
+        var cfg=new AiClient.Config(p.provider,endpoint(p.provider),p.model,p.temperature,p.systemPrompt);
         try{ai(s).credentialScope(cfg);}catch(AiClient.Failure ex){error(reply,s,ex.code(),"Проверь модель и адрес провайдера.");return;}
         LocalDate today=LocalDate.now(ZoneOffset.UTC);
         if(!usageDay.equals(today)){usageDay=today;dailyOwner.clear();dailyGuest.clear();}
@@ -542,7 +595,6 @@ public final class AdvisorRuntime implements AutoCloseable {
             sessions.keySet().stream().toList().forEach(this::disconnect);
             closed=true;
         }
-        if(provisioning!=null)provisioning.close();
         localAi.close();serverAi.close();indexer.shutdownNow();store.shutdown();
         try{if(!store.awaitTermination(2,TimeUnit.SECONDS))store.shutdownNow();}
         catch(InterruptedException ex){store.shutdownNow();Thread.currentThread().interrupt();}

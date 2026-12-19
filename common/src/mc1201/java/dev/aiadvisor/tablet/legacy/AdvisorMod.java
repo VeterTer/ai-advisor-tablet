@@ -81,7 +81,23 @@ public final class AdvisorMod {
     }
 
     static ServerState state(MinecraftServer server) { return STATES.get(server); }
-    static boolean localOnly(MinecraftServer server) { return !server.isDedicatedServer() && !server.isPublished(); }
+    static UUID hostIdentity(MinecraftServer server) {
+        if(server==null||server.isDedicatedServer()||server.getSingleplayerProfile()==null)return null;
+        return server.getSingleplayerProfile().getId();
+    }
+    static boolean localHost(ServerPlayer player) {
+        UUID host=hostIdentity(player.server);
+        return host!=null&&host.equals(player.getUUID())&&player.connection!=null
+                && player.connection.getRemoteAddress() instanceof io.netty.channel.local.LocalAddress;
+    }
+    static boolean blockedHostClaim(ServerPlayer player) {
+        UUID host=hostIdentity(player.server);
+        return host!=null&&host.equals(player.getUUID())&&!localHost(player);
+    }
+    static boolean borrowedHostTablet(ServerPlayer player,UUID owner) {
+        UUID host=hostIdentity(player.server);
+        return host!=null&&host.equals(owner)&&player.server.isPublished()&&!host.equals(player.getUUID());
+    }
 
     @SubscribeEvent
     public void starting(ServerAboutToStartEvent event) {
@@ -116,7 +132,7 @@ public final class AdvisorMod {
 
     @SubscribeEvent
     public void crafted(PlayerEvent.ItemCraftedEvent event) {
-        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        if (!(event.getEntity() instanceof ServerPlayer player) || player.isSpectator() || blockedHostClaim(player)) return;
         ServerState state = state(player.server);
         ItemStack stack = event.getCrafting();
         UUID candidate = TabletItem.craftCandidate(stack);

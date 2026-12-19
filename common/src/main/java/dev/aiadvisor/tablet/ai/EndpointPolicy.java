@@ -38,16 +38,20 @@ final class EndpointPolicy {
     private static AiClient.Failure fail(String code) { return new AiClient.Failure(code); }
 
     Resolved resolve(AiClient.Config cfg) {
-        if (cfg == null || cfg.provider() == null || cfg.model() == null) throw fail("BAD_CONFIGURATION");
+        return resolve(cfg, true);
+    }
+
+    Resolved resolve(AiClient.Config cfg, boolean requireModel) {
+        if (cfg == null || cfg.provider() == null) throw fail("BAD_CONFIGURATION");
         String provider = cfg.provider().strip().toLowerCase(Locale.ROOT);
         if (provider.equals("openai-compatible") || provider.equals("openai_compatible")) provider = "openai";
         if (provider.equals("lm-studio") || provider.equals("lm_studio")) provider = "lmstudio";
         String defaults = DEFAULTS.get(provider);
         if (defaults == null) throw fail("BAD_CONFIGURATION");
-        String model = cfg.model().strip();
-        if ("gemini".equals(provider) && model.startsWith("models/")) model = model.substring("models/".length());
-        if (!("gemini".equals(provider) ? GEMINI_MODEL : MODEL).matcher(model).matches())
-            throw fail("BAD_CONFIGURATION");
+        String requested = cfg.model() == null ? "" : cfg.model().strip();
+        String model = requested.isEmpty() && !requireModel
+                ? "discovery-placeholder" : normalizeModel(provider, requested);
+        if (model.isEmpty()) throw fail("BAD_CONFIGURATION");
         if (!Double.isFinite(cfg.temperature()) || cfg.temperature() < 0 || cfg.temperature() > 2
                 || (cfg.systemPrompt() != null && cfg.systemPrompt().length() > 4_096))
             throw fail("BAD_CONFIGURATION");
@@ -62,18 +66,41 @@ final class EndpointPolicy {
         if (OFFICIAL.containsValue(parts.origin()) && !officialEndpoint) throw fail("BLOCKED_ENDPOINT");
 
         String path = parts.path;
-        path = switch (provider) {
-            case "openai", "lmstudio" -> route(path, "/v1", "/chat/completions");
-            case "claude" -> route(path, "/v1", "/messages");
-            case "ollama" -> route(path, "", "/api/chat");
+        String catalogPath;
+        switch (provider) {
+            case "openai", "lmstudio" -> {
+                path = stripExactSuffix(path, "/models");
+                path = route(path, "/v1", "/chat/completions");
+                catalogPath = path.substring(0, path.length() - "/chat/completions".length()) + "/models";
+            }
+            case "claude" -> {
+                path = stripExactSuffix(path, "/models");
+                path = route(path, "/v1", "/messages");
+                catalogPath = path.substring(0, path.length() - "/messages".length()) + "/models";
+            }
+            case "ollama" -> {
+                path = stripExactSuffix(path, "/api/tags");
+                path = stripExactSuffix(path, "/api");
+                path = route(path, "", "/api/chat");
+                catalogPath = path.substring(0, path.length() - "/api/chat".length()) + "/api/tags";
+            }
             case "gemini" -> {
-                String suffix = "/models/" + model + ":generateContent";
-                if (path.endsWith(suffix)) yield path;
-                if (path.contains("/models/")) throw fail("BAD_CONFIGURATION");
-                yield (path.isEmpty() ? "/v1beta" : path) + suffix;
+                int formerModelAt = path.indexOf("/models/");
+                if (formerModelAt >= 0) {
+                    String former = path.substring(formerModelAt + "/models/".length());
+                    if (!former.endsWith(":generateContent")
+                            || !GEMINI_MODEL.matcher(former.substring(0, former.length() - ":generateContent".length())).matches())
+                        throw fail("BAD_CONFIGURATION");
+                    path = path.substring(0, formerModelAt);
+                } else {
+                    path = stripExactSuffix(path, "/models");
+                }
+                String base = path.isEmpty() ? "/v1beta" : path;
+                catalogPath = base + "/models";
+                path = catalogPath + "/" + model + ":generateContent";
             }
             default -> throw fail("BAD_CONFIGURATION");
-        };
+        }
         // Avoid accidental credential disclosure to unrelated paths on built-in cloud origins.
         if (officialEndpoint) {
             boolean canonical = switch (provider) {
@@ -85,8 +112,18 @@ final class EndpointPolicy {
             };
             if (!canonical) throw fail("BLOCKED_ENDPOINT");
         }
-        return new Resolved(provider, model, URI.create(parts.origin() + path), parts.origin(),
+        return new Resolved(provider, model, URI.create(parts.origin() + path),
+                URI.create(parts.origin() + catalogPath), parts.origin(),
                 officialEndpoint || !isLocal && (provider.equals("gemini") || provider.equals("claude")));
+    }
+
+    static String normalizeModel(String provider, String model) {
+        if ("gemini".equals(provider) && model.startsWith("models/")) model = model.substring("models/".length());
+        return ("gemini".equals(provider) ? GEMINI_MODEL : MODEL).matcher(model).matches() ? model : "";
+    }
+
+    private static String stripExactSuffix(String path, String suffix) {
+        return path.endsWith(suffix) ? path.substring(0, path.length() - suffix.length()) : path;
     }
 
     private static String route(String path, String defaultPath, String suffix) {
@@ -123,7 +160,7 @@ final class EndpointPolicy {
         }
     }
 
-    record Resolved(String provider, String model, URI uri, String origin, boolean keyRequired) {}
+    record Resolved(String provider, String model, URI uri, URI catalogUri, String origin, boolean keyRequired) {}
     private record Parts(String scheme, String host, int port, String path) {
         String origin() { return scheme + "://" + host + (port < 0 ? "" : ":" + port); }
         boolean loopback() { return host.equals("127.0.0.1") || host.equals("[::1]"); }

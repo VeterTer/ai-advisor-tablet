@@ -55,6 +55,7 @@ final class TabletItem extends Item {
     public InteractionResultHolder<ItemStack> use(Level level, Player actor, InteractionHand hand) {
         ItemStack held = actor.getItemInHand(hand);
         if (!(actor instanceof ServerPlayer player)) return InteractionResultHolder.sidedSuccess(held, level.isClientSide);
+        if (AdvisorMod.blockedHostClaim(player)) return InteractionResultHolder.fail(held);
         AdvisorMod.ServerState state = AdvisorMod.state(player.server);
         if (state == null) {
             LegacyNetwork.error(player,"server","Планшет недоступен в этом мире.");

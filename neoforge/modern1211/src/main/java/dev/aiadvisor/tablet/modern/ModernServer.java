@@ -49,7 +49,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 final class ModernServer {
     private static final Set<String> CLIENT_OPS =
-            Set.of("chat", "cancel", "close", "settings", "test", "history", "index", "rescan");
+            Set.of("chat", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
 
     private static final int REQUEST_BYTES = 12 * 1024;
     private static final int REQUEST_DEPTH = 16;
@@ -150,7 +150,7 @@ final class ModernServer {
     }
 
     private static void craft(PlayerEvent.ItemCraftedEvent event) {
-        if (!(event.getEntity() instanceof ServerPlayer player) || player.isSpectator()) return;
+        if (!(event.getEntity() instanceof ServerPlayer player) || player.isSpectator() || blockedHostClaim(player)) return;
         State state = state(player);
         ItemStack result = event.getCrafting();
         if (state == null || !isTablet(result) || !emptyIdentity(result)) return;
@@ -176,7 +176,7 @@ final class ModernServer {
 
     static void open(ServerPlayer player, InteractionHand hand) {
         State state = state(player);
-        if (state == null || player.isSpectator() || !takeBudget(state, player.getUUID())) return;
+        if (state == null || player.isSpectator() || blockedHostClaim(player) || !takeBudget(state, player.getUUID())) return;
         ItemStack stack = player.getItemInHand(hand);
         if (!isTablet(stack)) return;
         adoptCraft(state, stack);
@@ -195,17 +195,29 @@ final class ModernServer {
         }
         if (id == null) return;
         closeHeld(state, player, false);
-        Held held = new Held(hand, id, local(state));
+        Held held = new Held(hand, id, localHost(player));
         state.held.put(player.getUUID(), held);
         JsonObject msg = new JsonObject();
         msg.addProperty("op", "open");
         msg.addProperty("local", held.local);
         msg.addProperty("provision", state.server.isDedicatedServer() && state.server.usesAuthentication());
+        UUID host=hostIdentity(state.server);
+        msg.addProperty("borrowed",host!=null&&host.equals(id.owner)&&state.server.isPublished()&&!host.equals(player.getUUID()));
         forward(state, player, held, msg);
     }
 
-    private static boolean local(State state) {
-        return !state.server.isDedicatedServer() && !state.server.isPublished();
+    private static UUID hostIdentity(MinecraftServer server) {
+        if(server==null||server.isDedicatedServer()||server.getSingleplayerProfile()==null)return null;
+        return server.getSingleplayerProfile().getId();
+    }
+    private static boolean localHost(ServerPlayer player) {
+        UUID host=hostIdentity(player.getServer());
+        return host!=null&&host.equals(player.getUUID())&&player.connection!=null
+                && player.connection.getRemoteAddress() instanceof io.netty.channel.local.LocalAddress;
+    }
+    private static boolean blockedHostClaim(ServerPlayer player) {
+        UUID host=hostIdentity(player.getServer());
+        return host!=null&&host.equals(player.getUUID())&&!localHost(player);
     }
 
     static void receive(ServerPlayer player, String json) {
@@ -223,6 +235,7 @@ final class ModernServer {
         }
         msg.remove("local");
         msg.remove("provision");
+        msg.remove("borrowed");
         msg.remove("apiKey");
         msg.remove("key");
         msg.remove("secret");
@@ -239,7 +252,7 @@ final class ModernServer {
             return;
         }
         if ("rescan".equals(op)) {
-            if (!local(state) && !player.hasPermissions(2)) {
+            if (!localHost(player) && !player.hasPermissions(2)) {
                 error(player, "FORBIDDEN", "Пересканирование доступно администратору сервера.");
                 return;
             }
@@ -295,7 +308,7 @@ final class ModernServer {
     }
 
     private static boolean valid(State state, ServerPlayer player, Held held) {
-        return player.isAlive() && !player.isSpectator() && (!held.local || local(state))
+        return player.isAlive() && !player.isSpectator() && !blockedHostClaim(player) && (!held.local || localHost(player))
                 && held.id.equals(identity(player.getItemInHand(held.hand)))
                 && state.runtime.isActive(held.id.owner, held.id.tablet);
     }

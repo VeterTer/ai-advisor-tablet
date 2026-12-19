@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -49,10 +50,11 @@ public final class AiClient implements AutoCloseable {
     private final HttpClient http;
     private final ThreadPoolExecutor workers;
     private final EndpointPolicy endpoints;
-    private final Set<CompletableFuture<String>> pending = ConcurrentHashMap.newKeySet();
+    private final Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
 
     public record Config(String provider, String endpoint, String model, double temperature, String systemPrompt) {}
     public record Line(String role, String text) {}
+    public record Model(String id, String label) {}
 
     public static final class Failure extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -86,7 +88,7 @@ public final class AiClient implements AutoCloseable {
 
     /** Use this value to bind an owner-supplied key to its provider and configured credential scope. */
     public String credentialScope(Config cfg) {
-        EndpointPolicy.Resolved p = endpoints.resolve(cfg);
+        EndpointPolicy.Resolved p = endpoints.resolve(cfg, false);
         // Avoid classifying Gemini's model-specific endpoint as a new credential scope after model selection.
         String destination = p.uri().toString();
         if (p.provider().equals("gemini")) destination = destination.substring(0, destination.lastIndexOf("/models/"));
@@ -100,19 +102,33 @@ public final class AiClient implements AutoCloseable {
         } catch (Failure bad) {
             return CompletableFuture.failedFuture(bad);
         }
-        return submit(cfg, key, snapshot, crop(context, 12_000), false);
+        String snapshotContext = crop(context, 12_000);
+        return submit(() -> call(cfg, key, snapshot, snapshotContext, false));
     }
 
     public CompletableFuture<String> test(Config cfg, String key) {
-        return submit(cfg, key, List.of(new Line("user", "Reply with OK.")), "", true);
+        return submit(() -> call(cfg, key, List.of(new Line("user", "Reply with OK.")), "", true));
     }
 
-    private CompletableFuture<String> submit(Config cfg, String key, List<Line> history, String context, boolean test) {
-        CompletableFuture<String> result = new CompletableFuture<>();
+    /**
+     * Returns a bounded list of IDs exposed by the provider. Listing does not verify that each ID
+     * accepts chat requests, is free of charge, or has quota left for the supplied project.
+     */
+    public CompletableFuture<List<Model>> listModels(Config cfg, String key) {
+        return submit(() -> callModelList(cfg, key));
+    }
+
+    @FunctionalInterface
+    private interface Operation<T> {
+        T run() throws InterruptedException;
+    }
+
+    private <T> CompletableFuture<T> submit(Operation<T> operation) {
+        CompletableFuture<T> result = new CompletableFuture<>();
         FutureTask<Void> task = new FutureTask<>(() -> {
             if (result.isDone()) return null;
             try {
-                result.complete(call(cfg, key, history, context, test));
+                result.complete(operation.run());
             } catch (Failure fail) {
                 result.completeExceptionally(fail);
             } catch (InterruptedException interrupted) {
@@ -147,11 +163,48 @@ public final class AiClient implements AutoCloseable {
         JsonObject payload = request(cfg, target, history, context, test);
         byte[] bytes = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_REQUEST_BYTES) throw new Failure("CONTEXT_LIMIT");
-        HttpRequest.Builder request = HttpRequest.newBuilder(target.uri()).timeout(REQUEST_TIMEOUT)
-                .header("Content-Type", "application/json; charset=utf-8")
-                .header("Accept", "application/json")
+        long deadline = System.nanoTime() + REQUEST_TIMEOUT.toNanos();
+        HttpRequest.Builder request = requestBuilder(target.uri());
+        request.header("Content-Type", "application/json; charset=utf-8")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bytes));
-        switch (target.provider()) {
+        authenticate(request, target.provider(), safeKey);
+        JsonObject body = responseObject(request, deadline);
+        String answer = parseAnswer(target.provider(), body, test);
+        if (test) return "OK";
+        if (!safeKey.isEmpty()) answer = answer.replace(safeKey, "[redacted]");
+        return crop(answer, MAX_ANSWER_CHARS);
+    }
+
+    private List<Model> callModelList(Config cfg, String key) throws InterruptedException {
+        EndpointPolicy.Resolved target = endpoints.resolve(cfg, false);
+        String safeKey = validateKey(key, target.keyRequired());
+        long deadline = System.nanoTime() + REQUEST_TIMEOUT.toNanos();
+        List<Model> entries = new ArrayList<>();
+        Set<String> seenCursors = new HashSet<>();
+        String cursor = "";
+        for (int i = 0; i < ModelCatalog.MAX_PAGES; i++) {
+            HttpRequest.Builder request = requestBuilder(ModelCatalog.pageUri(target, cursor)).GET();
+            authenticate(request, target.provider(), safeKey);
+            ModelCatalog.Page page = ModelCatalog.parse(target.provider(), responseObject(request, deadline));
+            for (Model m : page.entries()) {
+                // No untrusted response should be able to echo a credential into client-visible model metadata.
+                if (!safeKey.isEmpty() && m.id().contains(safeKey)) continue;
+                String label = safeKey.isEmpty() ? m.label() : m.label().replace(safeKey, "[redacted]");
+                entries.add(new Model(m.id(), label));
+            }
+            cursor = page.next();
+            if (!safeKey.isEmpty() && cursor.contains(safeKey)) throw new Failure("INVALID_RESPONSE");
+            if (cursor.isEmpty() || !seenCursors.add(cursor)) break;
+        }
+        return ModelCatalog.results(target.provider(), entries);
+    }
+
+    private static HttpRequest.Builder requestBuilder(URI target) {
+        return HttpRequest.newBuilder(target).header("Accept", "application/json");
+    }
+
+    private static void authenticate(HttpRequest.Builder request, String provider, String safeKey) {
+        switch (provider) {
             case "claude" -> {
                 request.header("anthropic-version", "2023-06-01");
                 if (!safeKey.isEmpty()) request.header("x-api-key", safeKey);
@@ -164,6 +217,12 @@ public final class AiClient implements AutoCloseable {
             }
         }
 
+    }
+
+    private JsonObject responseObject(HttpRequest.Builder request, long deadline) throws InterruptedException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new Failure("TIMEOUT");
+        request.timeout(Duration.ofNanos(remaining));
         HttpResponse<byte[]> response;
         CompletableFuture<HttpResponse<byte[]>> network = http.sendAsync(request.build(), r -> {
             long size = r.headers().firstValueAsLong("Content-Length").orElse(-1);
@@ -171,7 +230,7 @@ public final class AiClient implements AutoCloseable {
             return new LimitedBody(MAX_RESPONSE_BYTES);
         });
         try {
-            response = network.get(REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            response = network.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (TimeoutException overdue) {
             network.cancel(true);
             throw new Failure("TIMEOUT");
@@ -191,10 +250,7 @@ public final class AiClient implements AutoCloseable {
         if (status < 200 || status >= 300) throw classify(status, response.body());
         JsonObject body = parseObject(response.body());
         if (body.has("error")) throw classify(400, response.body());
-        String answer = parseAnswer(target.provider(), body, test);
-        if (test) return "OK";
-        if (!safeKey.isEmpty()) answer = answer.replace(safeKey, "[redacted]");
-        return crop(answer, MAX_ANSWER_CHARS);
+        return body;
     }
 
     private static String validateKey(String key, boolean required) {

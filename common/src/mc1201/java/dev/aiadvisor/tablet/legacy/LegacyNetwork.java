@@ -19,10 +19,10 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class LegacyNetwork {
-    private static final String VERSION = "1";
+    private static final String VERSION = "2";
     private static final int C2S_LIMIT = 12_288;
     private static final int S2C_LIMIT = 30_000;
-    private static final Set<String> OPS = Set.of("chat", "cancel", "close", "settings", "test", "history", "index", "rescan");
+    private static final Set<String> OPS = Set.of("chat", "cancel", "close", "settings", "test", "models", "history", "index", "rescan");
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(AdvisorMod.MOD_ID,"tablet"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -99,9 +99,9 @@ final class LegacyNetwork {
     }
 
     static void open(ServerPlayer player, AdvisorMod.ServerState state, InteractionHand hand, TabletItem.Binding binding) {
-        if (!admit(player,state)) return;
+        if (AdvisorMod.blockedHostClaim(player)||!admit(player,state)) return;
         close(player,state,false);
-        HeldSession held = new HeldSession(hand,binding,AdvisorMod.localOnly(player.server));
+        HeldSession held = new HeldSession(hand,binding,AdvisorMod.localHost(player));
         state.sessions.put(player.getUUID(),held);
         JsonObject request = new JsonObject();
         request.addProperty("op","open");
@@ -128,7 +128,7 @@ final class LegacyNetwork {
         if (requestedSession == null || !requestedSession.isJsonPrimitive()
                 || !requestedSession.getAsJsonPrimitive().isString() || !held.token.equals(requestedSession.getAsString())) return;
         if ("rescan".equals(op)) {
-            if (!AdvisorMod.localOnly(player.server) && !player.hasPermissions(2)) {
+            if (!AdvisorMod.localHost(player) && !player.hasPermissions(2)) {
                 error(player,"permission","Пересканирование доступно администратору.");
                 return;
             }
@@ -174,10 +174,13 @@ final class LegacyNetwork {
         request.remove("apiKey");
         request.remove("key");
         request.remove("secret");
-        request.addProperty("local",held.local && AdvisorMod.localOnly(server));
+        request.addProperty("local",held.local && AdvisorMod.localHost(player));
         request.remove("provision");
-        if ("open".equals(request.get("op").getAsString()))
+        request.remove("borrowed");
+        if ("open".equals(request.get("op").getAsString())) {
             request.addProperty("provision", server.isDedicatedServer() && server.usesAuthentication());
+            request.addProperty("borrowed", AdvisorMod.borrowedHostTablet(player,held.binding.owner()));
+        }
         try {
             state.runtime.handle(holder,held.binding.owner(),held.binding.tablet(),request.toString(),
                     "chat".equals(request.get("op").getAsString()) ? state.context(player,held.hand) : "",
@@ -218,8 +221,8 @@ final class LegacyNetwork {
 
     private static boolean valid(ServerPlayer player, AdvisorMod.ServerState state, HeldSession held) {
         ItemStack stack = player.getItemInHand(held.hand);
-        return player.isAlive() && System.nanoTime()-held.started < java.util.concurrent.TimeUnit.MINUTES.toNanos(30)
-                && (!held.local || AdvisorMod.localOnly(player.server)) && stack.is(AdvisorMod.TABLET.get())
+        return player.isAlive() && !AdvisorMod.blockedHostClaim(player) && System.nanoTime()-held.started < java.util.concurrent.TimeUnit.MINUTES.toNanos(30)
+                && (!held.local || AdvisorMod.localHost(player)) && stack.is(AdvisorMod.TABLET.get())
                 && held.binding.equals(TabletItem.read(stack)) && state.runtime.isActive(held.binding.owner(),held.binding.tablet());
     }
 

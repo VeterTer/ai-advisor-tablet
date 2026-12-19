@@ -82,15 +82,31 @@ class AdvisorRuntimeTest {
                 e.sendResponseHeaders(200,b.length);e.getResponseBody().write(b);
             }
         });
+        mock.createContext("/v1/models",e->{
+            try(e){
+                String authorization=e.getRequestHeaders().getFirst("Authorization");
+                if(!("Bearer "+key).equals(authorization)){e.sendResponseHeaders(401,-1);return;}
+                byte[] bytes="{\"data\":[{\"id\":\"fake-model\"}]}".getBytes(UTF_8);
+                e.getResponseHeaders().set("Content-Type","application/json");
+                e.sendResponseHeaders(200,bytes.length);e.getResponseBody().write(bytes);
+            }
+        });
         mock.start();
-        try(AdvisorRuntime runtime=new AdvisorRuntime(world.resolve("mock-world"))){
+        try(AdvisorRuntime runtime=new AdvisorRuntime(world.resolve("mock-world"),Map.of("lmstudio","http://127.0.0.1:"+mock.getAddress().getPort()))){
             UUID id=runtime.activate(owner);
             String session=open(runtime,owner,id,true);
             AdvisorRuntime.stageLocalKey(UUID.fromString(session),key);
-            op(runtime,owner,id,Map.of("op","settings","session",session,"provider","lmstudio","model","fake-model",
-                    "endpoint","http://127.0.0.1:"+mock.getAddress().getPort(),"applyStagedKey",true,"guestAllowed",true));
+            op(runtime,owner,id,Map.of("op","settings","session",session,"provider","lmstudio",
+                    "endpoint","https://invalid.example","applyStagedKey",true,"guestAllowed",true));
             JsonObject settings=take("settings");
             assertTrue(settings.get("hasKey").getAsBoolean());assertFalse(settings.toString().contains(key));
+            assertFalse(settings.has("endpoint"));
+            assertEquals("",settings.get("model").getAsString());
+            JsonObject models=take("models");
+            assertEquals("fake-model",models.getAsJsonArray("models").get(0).getAsJsonObject().get("id").getAsString());
+            assertFalse(models.toString().contains(key));
+            op(runtime,owner,id,Map.of("op","settings","session",session,"model","fake-model"));
+            assertEquals("fake-model",take("settings").get("model").getAsString());
             runtime.replaceIndex(List.of(new AdvisorRuntime.Recipe("custom:loaded_recipe","minecraft:crafting","minecraft:copper_ingot","Copper Ingot",List.of("minecraft:copper_block"))),List.of("Example Mod"));
             JsonObject index;
             do {
@@ -110,9 +126,26 @@ class AdvisorRuntimeTest {
             assertEquals("custom:loaded_recipe",archive.get(1).getAsJsonObject().getAsJsonArray("recipes").get(0)
                     .getAsJsonObject().get("id").getAsString());
             runtime.disconnect(owner);
-            String guestSession=open(runtime,guest,id,true);
+            op(runtime,guest,id,Map.of("op","open","local",false,"borrowed",true));
+            JsonObject lan=take("opened");
+            assertTrue(lan.get("borrowed").getAsBoolean());
+            assertTrue(lan.get("hasKey").getAsBoolean());
+            assertFalse(lan.get("canSaveKey").getAsBoolean());
+            assertFalse(lan.toString().contains(key));
+            String guestSession=lan.get("session").getAsString();
             op(runtime,guest,id,Map.of("op","history","session",guestSession));
             assertEquals(0,take("history").getAsJsonArray("messages").size());
+            op(runtime,guest,id,Map.of("op","models","session",guestSession));
+            assertEquals("FORBIDDEN",take("error").get("code").getAsString());
+            AdvisorRuntime.stageLocalKey(UUID.fromString(guestSession),"guest-attempted-override");
+            op(runtime,guest,id,Map.of("op","settings","session",guestSession,"applyStagedKey",true));
+            assertFalse(take("settings").get("canSaveKey").getAsBoolean());
+            Thread.sleep(2550);
+            op(runtime,guest,id,Map.of("op","chat","session",guestSession,"text","LAN guest question"));
+            assertFalse(take("result").toString().contains(key));
+            assertEquals("Bearer "+key,header.get());
+            assertTrue(body.get().contains("LAN guest question"));
+
         }finally{
             mock.stop(0);System.setProperty("user.home",home);
         }
