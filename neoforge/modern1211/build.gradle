@@ -1,0 +1,40 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev'
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+base {
+    archivesName = 'ai-advisor-tablet-neoforge-1.21.1'
+}
+
+ext.legacySources = false
+apply from: rootProject.file('gradle/loader.gradle')
+
+neoForge {
+    enable {
+        version = providers.gradleProperty('neoforge_modern_version').get()
+        disableRecompilation = !providers.gradleProperty('advisorIncludeMinecraftSources').isPresent()
+    }
+    validateAccessTransformers = true
+    runs {
+        client { client(); gameDirectory = project.file('run/client') }
+        server {
+            server()
+            def smoke = providers.gradleProperty('advisorServerSmoke').isPresent()
+            gameDirectory = project.file(smoke ? 'run/smoke' : 'run/server')
+            programArgument('--nogui')
+            if (smoke) programArgument('--initSettings')
+        }
+        gameTestServer {
+            type = 'gameTestServer'
+            gameDirectory = project.file('run/gametest')
+            systemProperty('neoforge.enabledGameTestNamespaces', 'ai_advisor_tablet')
+        }
+    }
+    mods {
+        ai_advisor_tablet { sourceSet sourceSets.main }
+    }
+}

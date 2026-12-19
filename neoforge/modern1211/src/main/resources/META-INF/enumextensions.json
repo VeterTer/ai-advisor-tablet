@@ -1,0 +1,13 @@
+{
+  "entries": [
+    {
+      "enum": "net/minecraft/client/model/HumanoidModel$ArmPose",
+      "name": "AI_ADVISOR_TABLET_READ",
+      "constructor": "(ZLnet/neoforged/neoforge/client/IArmPoseTransformer;)V",
+      "parameters": {
+        "class": "dev/aiadvisor/tablet/modern/ModernArmPoseParameters",
+        "field": "POSE"
+      }
+    }
+  ]
+}

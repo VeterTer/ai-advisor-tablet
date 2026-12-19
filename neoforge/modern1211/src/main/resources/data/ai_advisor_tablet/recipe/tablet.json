@@ -1,0 +1,23 @@
+{
+  "type": "ai_advisor_tablet:tablet_crafting",
+  "category": "equipment",
+  "pattern": [
+    "CG",
+    "RC"
+  ],
+  "key": {
+    "C": {
+      "item": "minecraft:copper_ingot"
+    },
+    "G": {
+      "item": "minecraft:glass_pane"
+    },
+    "R": {
+      "item": "minecraft:redstone"
+    }
+  },
+  "result": {
+    "id": "ai_advisor_tablet:tablet",
+    "count": 1
+  }
+}

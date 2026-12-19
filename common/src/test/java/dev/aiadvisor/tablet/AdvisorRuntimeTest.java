@@ -1,0 +1,126 @@
+package dev.aiadvisor.tablet;
+
+import com.google.gson.*;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.net.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.*;
+
+class AdvisorRuntimeTest {
+    @TempDir Path world;
+    private static final Gson GSON=new Gson();
+    private final UUID owner=UUID.randomUUID(),guest=UUID.randomUUID();
+    private final BlockingQueue<JsonObject> replies=new LinkedBlockingQueue<>();
+    private void op(AdvisorRuntime r,UUID holder,UUID id,Map<String,?> request) {
+        r.handle(holder,owner,id,GSON.toJson(request),"",json->replies.add(JsonParser.parseString(json).getAsJsonObject()));
+    }
+    private JsonObject take(String event) throws InterruptedException {
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(7);
+        while(System.nanoTime()<deadline){
+            JsonObject p=replies.poll(200,TimeUnit.MILLISECONDS);
+            if(p!=null&&event.equals(p.get("op").getAsString()))return p;
+        }
+        throw new AssertionError("No packet "+event);
+    }
+    private String open(AdvisorRuntime r,UUID who,UUID id,boolean local)throws InterruptedException {
+        op(r,who,id,Map.of("op","open","local",local));
+        return take("opened").get("session").getAsString();
+    }
+    @Test void activationPersistsAndRevokesAllOldIds() throws Exception {
+        UUID old,current;
+        try(AdvisorRuntime runtime=new AdvisorRuntime(world)) {
+            old=runtime.activate(owner);
+            String session=open(runtime,owner,old,true);
+            current=runtime.activate(owner);
+            assertNotEquals(old,current);
+            assertFalse(runtime.isActive(owner,old));
+            op(runtime,owner,old,Map.of("op","chat","session",session,"text","Hello"));
+            assertEquals("REVOKED",take("error").get("code").getAsString());
+        }
+        try(AdvisorRuntime runtime=new AdvisorRuntime(world)){
+            assertFalse(runtime.isActive(owner,old));
+            assertTrue(runtime.isActive(owner,current));
+        }
+    }
+    @Test void guestPermissionsDuplicateUseAndOfflineSecrets() throws Exception {
+        try(AdvisorRuntime runtime=new AdvisorRuntime(world)){
+            UUID id=runtime.activate(owner);
+            op(runtime,guest,id,Map.of("op","open","local",false));
+            assertEquals("GUEST_DENIED",take("error").get("code").getAsString());
+            String ownerSession=open(runtime,owner,id,true);
+            op(runtime,owner,id,Map.of("op","settings","session",ownerSession,"guestAllowed",true,"model","gpt-4.1-mini"));
+            assertTrue(take("settings").get("guestAllowed").getAsBoolean());
+            op(runtime,guest,id,Map.of("op","open","local",false));
+            assertEquals("TABLET_IN_USE",take("error").get("code").getAsString());
+            runtime.disconnect(owner);
+            String session=open(runtime,guest,id,false);
+            op(runtime,guest,id,Map.of("op","settings","session",session,"model","cannot-change","shareContext",true,"shareInventory",true));
+            assertEquals("gpt-4.1-mini",take("settings").get("model").getAsString());
+            assertTrue(runtime.sharesInventory(guest));
+            op(runtime,guest,id,Map.of("op","chat","session",session,"text","question"));
+            assertEquals("AUTH_REQUIRED",take("error").get("code").getAsString());
+        }
+    }
+    @Test void loopbackChatUsesAuthoritativeRecipeAndKeepsKeyOffProtocolAndDisk() throws Exception {
+        String home=System.getProperty("user.home");
+        System.setProperty("user.home",world.resolve("fake-home").toString());
+        AtomicReference<String> body=new AtomicReference<>(),header=new AtomicReference<>();
+        HttpServer mock=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        String key="test-fake-advisor-key";
+        mock.createContext("/v1/chat/completions",e->{
+            try(e){
+                body.set(new String(e.getRequestBody().readAllBytes(),UTF_8));
+                header.set(e.getRequestHeaders().getFirst("Authorization"));
+                byte[] b=("{\"choices\":[{\"message\":{\"content\":\"Use the copper recipe. "+key+"\"}}]}").getBytes(UTF_8);
+                e.getResponseHeaders().set("Content-Type","application/json");
+                e.sendResponseHeaders(200,b.length);e.getResponseBody().write(b);
+            }
+        });
+        mock.start();
+        try(AdvisorRuntime runtime=new AdvisorRuntime(world.resolve("mock-world"))){
+            UUID id=runtime.activate(owner);
+            String session=open(runtime,owner,id,true);
+            AdvisorRuntime.stageLocalKey(UUID.fromString(session),key);
+            op(runtime,owner,id,Map.of("op","settings","session",session,"provider","lmstudio","model","fake-model",
+                    "endpoint","http://127.0.0.1:"+mock.getAddress().getPort(),"applyStagedKey",true,"guestAllowed",true));
+            JsonObject settings=take("settings");
+            assertTrue(settings.get("hasKey").getAsBoolean());assertFalse(settings.toString().contains(key));
+            runtime.replaceIndex(List.of(new AdvisorRuntime.Recipe("custom:loaded_recipe","minecraft:crafting","minecraft:copper_ingot","Copper Ingot",List.of("minecraft:copper_block"))),List.of("Example Mod"));
+            JsonObject index;
+            do {
+                op(runtime,owner,id,Map.of("op","index","session",session));
+                index=take("index");
+            } while(index.get("revision").getAsInt()==0);
+            op(runtime,owner,id,Map.of("op","chat","session",session,"text","Как получить медный слиток?",
+                    "itemHints",List.of("minecraft:copper_ingot","unverified:no_recipe","https://invalid")));
+            JsonObject result=take("result");
+            assertEquals("custom:loaded_recipe",result.getAsJsonArray("recipes").get(0).getAsJsonObject().get("id").getAsString());
+            assertEquals("Bearer "+key,header.get());
+            assertTrue(body.get().contains("custom:loaded_recipe"));assertFalse(body.get().contains(key));
+            assertFalse(result.toString().contains(key));
+            op(runtime,owner,id,Map.of("op","history","session",session));
+            var archive=take("history").getAsJsonArray("messages");
+            assertEquals(2,archive.size());
+            assertEquals("custom:loaded_recipe",archive.get(1).getAsJsonObject().getAsJsonArray("recipes").get(0)
+                    .getAsJsonObject().get("id").getAsString());
+            runtime.disconnect(owner);
+            String guestSession=open(runtime,guest,id,true);
+            op(runtime,guest,id,Map.of("op","history","session",guestSession));
+            assertEquals(0,take("history").getAsJsonArray("messages").size());
+        }finally{
+            mock.stop(0);System.setProperty("user.home",home);
+        }
+        try(var paths=Files.walk(world)){
+            for(Path file:paths.filter(Files::isRegularFile).toList()){
+                byte[] bytes=Files.readAllBytes(file);
+                assertFalse(new String(bytes,UTF_8).contains(key),"Key leaked into "+file.getFileName());
+            }
+        }
+    }
+}

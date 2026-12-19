@@ -1,0 +1,23 @@
+// Included by target projects after their Java/Minecraft plugins are applied.
+def commonProject = rootProject.project(':common')
+def assetRoot = commonProject.layout.projectDirectory
+sourceSets.main {
+    java.srcDir(assetRoot.dir('src/main/java'))
+    resources.srcDir(assetRoot.dir('src/main/resources'))
+    if (project.ext.legacySources) {
+        java.srcDir(assetRoot.dir('src/mc1201/java'))
+        resources.srcDir(assetRoot.dir('src/mc1201/resources'))
+    }
+}
+
+def modProperties = [
+    mod_id: providers.gradleProperty('mod_id').get(),
+    mod_name: providers.gradleProperty('mod_name').get(),
+    mod_version: project.version.toString()
+]
+tasks.named('processResources', ProcessResources) {
+    inputs.properties(modProperties)
+    filesMatching(['META-INF/mods.toml', 'META-INF/neoforge.mods.toml']) {
+        expand(modProperties)
+    }
+}

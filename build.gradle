@@ -1,0 +1,29 @@
+plugins {
+    id 'base'
+    id 'net.neoforged.moddev.legacyforge' version '2.0.151' apply false
+    id 'net.neoforged.moddev' version '2.0.151' apply false
+}
+
+allprojects {
+    group = providers.gradleProperty('mod_group').get()
+    version = providers.gradleProperty('mod_version').get()
+
+    repositories {
+        mavenCentral()
+    }
+
+    tasks.withType(AbstractArchiveTask).configureEach {
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+    }
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = 'UTF-8'
+    }
+}
+
+tasks.named('check') {
+    dependsOn ':common:check', ':forge:check', ':neoforge:legacy1201:check', ':neoforge:modern1211:check'
+}
+tasks.named('assemble') {
+    dependsOn ':forge:assemble', ':neoforge:legacy1201:assemble', ':neoforge:modern1211:assemble'
+}
